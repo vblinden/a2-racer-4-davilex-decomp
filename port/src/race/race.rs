@@ -64,6 +64,8 @@ pub struct RaceOptions {
 	pub turbo: f32,
 	/// Testing: drive by itself along the drive map (also with A2_AUTOPILOT=1).
 	pub autopilot: bool,
+	/// The menu's OPPONENTS inis flag: chases have no rival racers.
+	pub opponents: bool,
 }
 
 impl Default for RaceOptions {
@@ -88,6 +90,7 @@ impl Default for RaceOptions {
 			money: 0,
 			turbo: 0.0,
 			autopilot: false,
+			opponents: true,
 		}
 	}
 }
@@ -1753,7 +1756,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 	}
 	let mut cop_rnd: u32 = 777;
 	// Testing: A2_RIVALS=0 races alone.
-	let mut rivals = FIELD - 1;
+	let mut rivals = if opt.opponents { FIELD - 1 } else { 0 };
 	if let Some(rv) = getenv("A2_RIVALS") {
 		rivals = atoi(&rv).clamp(0, FIELD - 1);
 	}
