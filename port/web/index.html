@@ -123,6 +123,67 @@ function exists(path) {
   try { FS.stat(path); return true; } catch (e) { return false; }
 }
 
+
+// SHA-1 of a byte array as hex. crypto.subtle is only available in secure contexts
+// (HTTPS or localhost), so plain-HTTP LAN/Tailscale pages use the JS fallback.
+async function sha1Hex(data) {
+  if (globalThis.crypto && crypto.subtle) {
+    return [...new Uint8Array(await crypto.subtle.digest('SHA-1', data))]
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const w = new Uint32Array(80);
+  let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+  const block = off => {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 80; i++) {
+      const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = (x << 1) | (x >>> 31);
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const t = ((((a << 5) | (a >>> 27)) >>> 0) + f + e + k + w[i]) >>> 0;
+      e = d; d = c; c = ((b << 30) | (b >>> 2)) >>> 0; b = a; a = t;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+  };
+  let off = 0;
+  for (; off + 64 <= data.length; off += 64) block(off);
+  const rem = data.length - off;
+  const pad = new Uint8Array(rem < 56 ? 64 : 128);
+  pad.set(data.subarray(off));
+  pad[rem] = 0x80;
+  const pdv = new DataView(pad.buffer);
+  pdv.setUint32(pad.length - 8, Math.floor(data.length / 0x20000000), false);
+  pdv.setUint32(pad.length - 4, (data.length << 3) >>> 0, false);
+  for (let p = 0; p < pad.length; p += 64) {
+    for (let i = 0; i < 16; i++) w[i] = pdv.getUint32(p + i * 4, false);
+    for (let i = 16; i < 80; i++) {
+      const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = (x << 1) | (x >>> 31);
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const t = ((((a << 5) | (a >>> 27)) >>> 0) + f + e + k + w[i]) >>> 0;
+      e = d; d = c; c = ((b << 30) | (b >>> 2)) >>> 0; b = a; a = t;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4].map(x => x.toString(16).padStart(8, '0')).join('');
+}
+
 function hasDisc() {
   return exists(DISC) && FS.readdir(DISC).some(n => n.toLowerCase() === 'spel.dat');
 }
@@ -177,8 +238,7 @@ async function downloadDisc() {
     }
     if (n !== ARCHIVE_SIZE) throw new Error('the download stopped early');
     $('fetch-state').textContent = 'Checking the download…';
-    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-1', data))]
-      .map(b => b.toString(16).padStart(2, '0')).join('');
+    const hash = await sha1Hex(new Uint8Array(data));
     if (hash !== ARCHIVE_SHA1) throw new Error('it is not the expected CD image');
     if (!discFile) discFile = { name: 'A2RACER4.bin from the Internet Archive', size: n, data };
   } catch (e) {
