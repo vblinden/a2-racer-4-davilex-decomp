@@ -627,16 +627,23 @@ impl Effects {
 		glDisable(GL_BLEND);
 		glDepthMask(GL_TRUE);
 
-		// The flying bits: small meshes of s_sfx.pcx, tumbling.
-		for b in &self.bit_list {
-			let Some(mesh) = &b.mesh else { continue };
-			glPushMatrix();
-			glTranslatef(b.p[0], b.p[1], b.p[2]);
-			gl_rotate(b.rot[1], 0.0, 1.0, 0.0);
-			gl_rotate(b.rot[0], 1.0, 0.0, 0.0);
-			gl_rotate(b.rot[2], 0.0, 0.0, 1.0);
-			r.draw_mesh(mesh, self.sfx_tex, None);
-			glPopMatrix();
+		// The flying bits: small meshes of s_sfx.pcx, tumbling. The pieces' vertex
+		// alpha is at most 0.5, so bind's colour-key test (GREATER 0.5) would discard
+		// them whole; the original colour-keys on the texel alone, vertex alpha
+		// ignored — a reference of 0 keeps that (pink texels have alpha 0).
+		if !self.bit_list.is_empty() {
+			r.bind(self.sfx_tex);
+			glAlphaFunc(GL_GREATER, 0.0);
+			for b in &self.bit_list {
+				let Some(mesh) = &b.mesh else { continue };
+				glPushMatrix();
+				glTranslatef(b.p[0], b.p[1], b.p[2]);
+				gl_rotate(b.rot[1], 0.0, 1.0, 0.0);
+				gl_rotate(b.rot[0], 1.0, 0.0, 0.0);
+				gl_rotate(b.rot[2], 0.0, 0.0, 1.0);
+				r.draw_indexed(&mesh.vertices, &mesh.indices);
+				glPopMatrix();
+			}
 		}
 
 		// The scenery pieces: every piece's mesh vertices transformed here and put in a
@@ -645,6 +652,7 @@ impl Effects {
 		// sand and mud.
 		if !self.pieces.is_empty() {
 			r.bind(self.sfx_tex);
+			glAlphaFunc(GL_GREATER, 0.0);
 			let mut verts = self.verts.borrow_mut();
 			verts.clear();
 			for q in &self.pieces {

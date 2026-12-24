@@ -711,13 +711,15 @@ impl Hud {
 		self.draw_requestor(r);
 		let o = &self.overlay;
 		let lang = &self.lang;
-		// 3, 2, 1, go: each digit grows in during its second.
+		// 3, 2, 1, go (Ovl_Start.cpp FUN_00496110): each digit appears at scale 1 and
+		// over 0.9 s grows to 9 while fading out; GO does the same over 1.0 s.
 		if rules.phase == RaceRules::COUNTDOWN {
 			let n = (rules.countdown as i32 + 1).clamp(1, 3);
-			let f = rules.countdown - (n - 1) as f32;
-			o.element(r, &format!("OVL_START_DIGIT_{}", n), 0.0, 1.5 + (1.0 - f) * 0.5, 1.0, 0);
+			let fr = ((n as f32 - rules.countdown) / 0.9).clamp(0.0, 1.0);
+			o.element_faded(r, &format!("OVL_START_DIGIT_{}", n), 0.0, 1.0 + 8.0 * fr, 1.0, 0, 1.0 - fr);
 		} else if rules.phase == RaceRules::RACING && rules.time < 1.0 {
-			o.element(r, "OVL_START_GO", 0.0, 1.5 + rules.time, 1.0, 0);
+			let fr = rules.time.clamp(0.0, 1.0);
+			o.element_faded(r, "OVL_START_GO", 0.0, 1.0 + 8.0 * fr, 1.0, 0, 1.0 - fr);
 		} else if rules.phase == RaceRules::RACING
 			&& rules.circuit
 			&& rules.lap == rules.laps
@@ -1211,10 +1213,10 @@ fn set_phase(
 		return;
 	}
 	let Some(parts) = t.parts.get(&rc.damage_model.phases[phase as usize]) else { return };
+	// Parts with damaged = 0 exist on a pristine car too (they bend at the first
+	// damage); only damaged >= 1101 is the never-damaged sentinel, handled in
+	// update_pieces.
 	for d in parts {
-		if d.damaged <= 0 {
-			continue;
-		}
 		let mut p = Piece { def: d.clone(), mesh: None, tex: 0, state: Piece::ON, bent_at: 0.0 };
 		if let Some(f) = track.animation(&d.anim)
 			&& !f.is_empty()
@@ -1471,6 +1473,13 @@ fn obstacle_of_bounds(min: &[f32; 3], max: &[f32; 3], pos: &[f32; 3], yaw_deg: f
 		hx: (max[0] - min[0]) / 2.0,
 		hz: (max[2] - min[2]) / 2.0,
 	}
+}
+
+/// A model's pickup radius (Mesh.c FUN_004bf5e0): the XZ half-diagonal of its bounds.
+fn mesh_radius_xz(m: &Mesh) -> f32 {
+	let hx = (m.max[0] - m.min[0]) / 2.0;
+	let hz = (m.max[2] - m.min[2]) / 2.0;
+	(hx * hx + hz * hz).sqrt()
 }
 
 fn mesh_radius(m: Option<&Rc<Mesh>>) -> f32 {
@@ -2178,7 +2187,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			b.tex = textures.get(&frames[0].texture);
 		}
 		if let Some(m) = &b.mesh {
-			b.radius = (m.max[0] - m.min[0]).max(m.max[2] - m.min[2]) / 2.0;
+			b.radius = mesh_radius_xz(m);
 		}
 		bonuses.push(b);
 	}
@@ -3306,7 +3315,11 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		fov += (fov_target - fov) * (frame_dt / (if fov_target > 60.0 { 1.0 } else { 0.5 })).min(1.0);
 		{
 			let car_pos = racers[0].car.pos;
-			let car_r = racers[0].car.spec.wheel_front[0].max(8.0) + 4.0;
+			let car_r = racers[0]
+				.model
+				.body
+				.as_ref()
+				.map_or_else(|| racers[0].car.spec.wheel_front[0].max(8.0) + 4.0, |m| mesh_radius_xz(m));
 			for b in bonuses.iter_mut() {
 				let obj = &track.objects[b.obj];
 				let k = bonus_kind(&obj.animation);
@@ -3787,7 +3800,10 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					&r,
 					&rc.car,
 					&rc.model,
-					rc.damage <= rc.damage_model.window as f32,
+					// In the driver's own view the eye is inside the cabin: the
+					// reflective windows would fill the screen (the original hides
+					// parts per camera, Object3d +0x90).
+					rc.damage <= rc.damage_model.window as f32 && !(camera == 1 && rc.player),
 					rc.phase,
 					Some(&tint),
 					pose,
@@ -3824,7 +3840,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		for b in &debris {
 			glPushMatrix();
 			glTranslatef(b.pos[0], b.pos[1], b.pos[2]);
-			gl_rotate(-b.yaw * 180.0 / PI, 0.0, 1.0, 0.0);
+			gl_rotate(b.yaw * 180.0 / PI + b.def.rot[1], 0.0, 1.0, 0.0);
 			gl_rotate(b.def.rot[0], 1.0, 0.0, 0.0);
 			gl_rotate(b.def.rot[2], 0.0, 0.0, 1.0);
 			r.draw_mesh(&b.mesh, b.tex, None);
@@ -3894,16 +3910,30 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				if rc.siren != 0
 					&& let Some(beacon) = &beacon
 				{
-					let sc = 0.0f32.max((dot.abs() - 0.6) * 12.0);
+					// Both beacons turn the same way at 6000/1024 turns a second (the
+					// left starting half a turn ahead), and each flashes by the dot of
+					// the camera direction with its own turned forward (car_whl.cpp).
+					let fr = f[0] * rr[0] + f[1] * rr[1] + f[2] * rr[2];
+					let spin = clock * 6000.0 * 360.0 / 1024.0;
 					let mut side = -1;
-					while side <= 1 && sc > 0.0 {
-						glPushMatrix();
-						gl_mult_world(&rr, &uu, &ff, &pose.pos);
-						glTranslatef(3.2 * side as f32, 15.0, -2.8);
-						gl_rotate(clock * 6000.0 * 360.0 / 1024.0 * side as f32, 0.0, 1.0, 0.0);
-						glScalef(sc, sc, sc);
-						r.draw_mesh(beacon, beacon_tex, None);
-						glPopMatrix();
+					while side <= 1 {
+						let phase = if side < 0 {
+							180.0 + (rc.entry as f32 * 197.0) % 360.0
+						} else {
+							(rc.entry as f32 * 311.0) % 360.0
+						};
+						let th = (spin + phase) * PI / 180.0;
+						let bdot = th.sin() * fr + th.cos() * dot;
+						let sc = 0.0f32.max((bdot.abs() - 0.6) * 12.0);
+						if sc > 0.0 {
+							glPushMatrix();
+							gl_mult_world(&rr, &uu, &ff, &pose.pos);
+							glTranslatef(3.2 * side as f32, 15.0, -2.8);
+							gl_rotate(spin + phase, 0.0, 1.0, 0.0);
+							glScalef(sc, sc, sc);
+							r.draw_mesh(beacon, beacon_tex, None);
+							glPopMatrix();
+						}
 						side += 2;
 					}
 				}
@@ -3913,7 +3943,12 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			glDepthMask(GL_TRUE);
 		}
 		// The pick-ups turn (OnInit: anglespeed 600, in 1024ths of a turn a second) and
-		// pulse (OnFramecall: 1 + 0.3 sin(pi t)); taken, they shrink away (OnFadeout).
+		// pulse (OnFramecall: 1 + 0.3 sin(pi t)); taken, they shrink away over their
+		// 3 s fadeout. All are drawn translucent (shademode 1: SRCALPHA blend, no
+		// depth write), from their vertex alpha.
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glDepthMask(GL_FALSE);
 		for b in &bonuses {
 			let obj = &track.objects[b.obj];
 			let d = ((obj.chunk - c) % n + n) % n;
@@ -3924,15 +3959,19 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			let prefix: String = obj.animation.chars().take(7).collect();
 			let mut pulse = 1.0 + (if equal_ci(&prefix, "pw_1pts") { 0.2 } else { 0.3 }) * (PI * clock).sin();
 			if b.state == Bonus::FADING {
-				pulse *= 0.0f32.max(1.0 - (clock - b.taken) / 0.5);
+				pulse *= 0.0f32.max(1.0 - (clock - b.taken) / 3.0);
 			}
 			glPushMatrix();
 			glTranslatef(obj.pos[0], obj.pos[1], obj.pos[2]);
 			gl_rotate(obj.rot[1] + clock * 600.0 * 360.0 / 1024.0, 0.0, 1.0, 0.0);
+			gl_rotate(obj.rot[0], 1.0, 0.0, 0.0);
+			gl_rotate(obj.rot[2], 0.0, 0.0, 1.0);
 			glScalef(pulse, pulse, pulse);
-			r.draw_mesh(mesh, b.tex, None);
+			r.draw_mesh_blended(mesh, b.tex, None);
 			glPopMatrix();
 		}
+		glDepthMask(GL_TRUE);
+		glDisable(GL_BLEND);
 		hud.flash = flash_message;
 		hud.turbo = turbo;
 		hud.damage = racers[0].damage;
