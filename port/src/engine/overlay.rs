@@ -235,6 +235,25 @@ impl Overlay {
 	/// Draws an element, turned by angle degrees (clockwise) around its origin, scaled by
 	/// zoom (the start digits grow in), and by stretch across (a bar filling up).
 	pub fn element(&self, r: &Renderer, name: &str, angle: f32, zoom: f32, stretch: f32, frame: usize) {
+		self.element_inner(r, name, angle, zoom, stretch, frame, 1.0);
+	}
+
+	/// Like element, with the whole element's alpha multiplied by `fade` (the start
+	/// digits grow and fade out over their second).
+	pub fn element_faded(
+		&self,
+		r: &Renderer,
+		name: &str,
+		angle: f32,
+		zoom: f32,
+		stretch: f32,
+		frame: usize,
+		fade: f32,
+	) {
+		self.element_inner(r, name, angle, zoom, stretch, frame, fade);
+	}
+
+	fn element_inner(&self, r: &Renderer, name: &str, angle: f32, zoom: f32, stretch: f32, frame: usize, fade: f32) {
 		let Some(e) = self.elements.get(name) else { return };
 		let Some(mut mesh) = e.mesh.as_ref() else { return };
 		let mut tex = e.tex;
@@ -245,17 +264,20 @@ impl Overlay {
 			mesh = m;
 			tex = e.frames[frame].1;
 		}
+		// The direction arrows and the turn-around sign are signs modelled lying down (x, z),
+		// front face toward -y: stood up with -90 degrees about x, +z is up the sign and the
+		// front face toward the viewer. Their Position anchors the bottom of the sign's
+		// screen rectangle, so it is lifted by the model's z extent.
+		let sign = name.starts_with("OVL_DIRECTION_") || name == "OVL_TURNAROUND_FRAME";
 		glPushMatrix();
-		glTranslatef(e.x, e.y, 0.0);
+		glTranslatef(e.x, if sign { e.y + mesh.max[2] } else { e.y }, 0.0);
 		// The models' y axis points up the screen.
 		glScalef(zoom * stretch, -zoom, zoom);
 		if angle != 0.0 {
 			gl_rotate(-angle, 0.0, 0.0, 1.0);
 		}
-		// The direction arrows and the turn-around sign are signs modelled lying down (x, z):
-		// stood up, z runs down the screen.
-		if name.starts_with("OVL_DIRECTION_") || name == "OVL_TURNAROUND_FRAME" {
-			gl_rotate(90.0, 1.0, 0.0, 0.0);
+		if sign {
+			gl_rotate(-90.0, 1.0, 0.0, 0.0);
 		}
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE as GLint);
 		// The dashboard is see-through (its vertices' alpha), the glass over it more so; the
@@ -266,7 +288,16 @@ impl Overlay {
 		} else {
 			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 		}
-		r.draw_mesh_blended(mesh, tex, if e.tinted { Some(&e.rgba) } else { None });
+		let tint = if e.tinted {
+			let mut c = e.rgba;
+			c[3] *= fade;
+			Some(c)
+		} else if fade < 1.0 {
+			Some([1.0, 1.0, 1.0, fade])
+		} else {
+			None
+		};
+		r.draw_mesh_blended(mesh, tex, tint.as_ref());
 		glDisable(GL_BLEND);
 		glPopMatrix();
 	}
