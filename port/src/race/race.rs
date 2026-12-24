@@ -2537,6 +2537,15 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		}
 		let obstacles = Rc::new(obstacles_v);
 		while acc >= STEP {
+			// Refresh the keyboard input per step (not just per frame): at a low frame
+			// rate a frame's worth of steps would otherwise all drive on stale keys.
+			if !autopilot && opt.device == 0 {
+				player_in.steer = (if keyispressed(keys.right) { 1.0 } else { 0.0 })
+					- (if keyispressed(keys.left) { 1.0 } else { 0.0 });
+				player_in.throttle = if keyispressed(keys.up) { 1.0 } else { 0.0 };
+				player_in.brake = if keyispressed(keys.down) { 1.0 } else { 0.0 };
+				player_in.handbrake = keyispressed(keys.handbrake);
+			}
 			lights_red = LIGHT_CYCLE[light_step].0 != 0;
 			for rc in racers.iter_mut() {
 				if !rc.hidden && !rc.on_path {

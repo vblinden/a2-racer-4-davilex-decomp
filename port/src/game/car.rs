@@ -390,10 +390,12 @@ impl Car {
 			}
 
 			// Engine: full pull at low speed, none at the top speed. Brake, then reverse.
+			// (4.5 m/s^2 plain / 9 turbo felt sluggish next to the original's Ipion car,
+			// whose turbo push alone is 12.5 + 0.625 v m/s^2.)
 			let throttle = if inp.turbo { 1.0 } else { inp.throttle };
 			if throttle > 0.0 {
 				let frac = clamp(vf / v_top, 0.0, 1.0);
-				drive += throttle * m * (if inp.turbo { 9.0 } else { 4.5 }) * (1.0 - frac * frac);
+				drive += throttle * m * (if inp.turbo { 12.5 } else { 7.5 }) * (1.0 - frac * frac);
 			}
 			if inp.brake > 0.0 {
 				if vf > 0.5 {

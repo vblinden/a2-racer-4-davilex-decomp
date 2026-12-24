@@ -458,7 +458,7 @@ setInterval(() => {
 var Module = {
   // Cache-bust the WASM so a browser that cached an older build cannot keep running a
   // stale (e.g. cropped) renderer after the page itself updated.
-  locateFile: path => path.endsWith('.wasm') ? path + '?v=20261224g' : path,
+  locateFile: path => path.endsWith('.wasm') ? path + '?v=20261224h' : path,
   canvas: $('canvas'),
   print: text => console.log(text),
   printErr: text => {
@@ -501,6 +501,6 @@ var Module = {
 };
 window.addEventListener('error', e => log(String(e.message)));
 </script>
-<script src="a2racer4.js?v=20261224g" async></script>
+<script src="a2racer4.js?v=20261224h" async></script>
 </body>
 </html>
