@@ -3691,6 +3691,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			r.draw_chunk_batched(&track.road.chunks[(((c + k) % n + n) % n) as usize], &road_tex);
 		}
 		r.flush_chunk_batch(&road_tex);
+		r.begin_objects();
 		for (oi, o) in track.objects.iter().enumerate() {
 			if (police_on && (o.r#type == 9 || o.r#type == 28)) || o.r#type == 25 || loose.loose(oi) {
 				continue; // drawn as cars, as pick-ups, and where they were knocked to
@@ -3710,14 +3711,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				fi = LIGHT_CYCLE[light_step].0.min(frames.len() as i32 - 1) as usize;
 			}
 			let Some(m) = meshes.get(&frames[fi].mesh) else { continue };
-			glPushMatrix();
-			glTranslatef(o.pos[0], o.pos[1], o.pos[2]);
-			gl_rotate(o.rot[1], 0.0, 1.0, 0.0);
-			gl_rotate(o.rot[0], 1.0, 0.0, 0.0);
-			gl_rotate(o.rot[2], 0.0, 0.0, 1.0);
-			r.draw_mesh(&m, textures.get(&frames[fi].texture), None);
-			glPopMatrix();
+			r.object_mesh(textures.get(&frames[fi].texture), &m, o.pos, o.rot);
 		}
+		r.flush_objects();
 		// The cars' shadows (gfx_shdw.cpp): s_shadow's square stretched over the body's
 		// box, each corner dropped onto the ground under it, blended SRCALPHA,
 		// INVSRCALPHA.

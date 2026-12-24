@@ -30,6 +30,9 @@ pub struct Renderer<'a> {
 	chunk_cache: RefCell<BTreeMap<usize, [Option<Rc<Mesh>>; 4]>>,
 	/// Visible road chunks accumulated per texture list, drawn in four calls.
 	road_batch: RefCell<[IndexedBatch; 4]>,
+	/// Static objects accumulated by texture, drawn in one call per texture; the buffers
+	/// (and their capacities) are reused every frame.
+	object_batch: RefCell<BTreeMap<u32, IndexedBatch>>,
 }
 
 impl<'a> Renderer<'a> {
@@ -39,6 +42,7 @@ impl<'a> Renderer<'a> {
 			eye: [0.0; 3],
 			chunk_cache: RefCell::new(BTreeMap::new()),
 			road_batch: RefCell::new(Default::default()),
+			object_batch: RefCell::new(BTreeMap::new()),
 		}
 	}
 
@@ -211,6 +215,39 @@ impl<'a> Renderer<'a> {
 		entry.clone()
 	}
 
+	/// Starts a frame's worth of batched static objects (see object_mesh).
+	pub fn begin_objects(&self) {
+		for (_, b) in self.object_batch.borrow_mut().iter_mut() {
+			b.verts.clear();
+			b.indices.clear();
+		}
+	}
+
+	/// Adds one placed model to its texture's batch (transformed like the race's object
+	/// placement: translate, then rotations about y, x, z).
+	pub fn object_mesh(&self, tex: u32, m: &Mesh, pos: [f32; 3], rot: [f32; 3]) {
+		let mut batch = self.object_batch.borrow_mut();
+		let entry = batch.entry(tex).or_default();
+		if !append_mesh_indexed(&mut entry.verts, &mut entry.indices, m, pos, rot) {
+			self.bind(tex);
+			self.draw_indexed(&entry.verts, &entry.indices);
+			entry.verts.clear();
+			entry.indices.clear();
+			append_mesh_indexed(&mut entry.verts, &mut entry.indices, m, pos, rot);
+		}
+	}
+
+	/// Draws the batched static objects, one call per texture.
+	pub fn flush_objects(&self) {
+		let batch = self.object_batch.borrow();
+		for (tex, b) in batch.iter() {
+			if !b.indices.is_empty() {
+				self.bind(*tex);
+				self.draw_indexed(&b.verts, &b.indices);
+			}
+		}
+	}
+
 	/// A chunk's four lists with the stage's road, grass, second grass and rail textures.
 	pub fn draw_chunk(&self, c: &RoadChunk, tex: &[u32; 4]) {
 		let meshes = self.chunk_meshes(c);
@@ -245,6 +282,46 @@ impl<'a> Renderer<'a> {
 
 /// Appends a mesh indexed (shared vertices) to `out_verts`/`out_indices`, transformed like
 /// append_mesh. Returns false (appending nothing) if the vertices would overflow u16.
+
+/// Appends a mesh indexed (shared vertices) to `out_verts`/`out_indices`, transformed by
+/// translate(pos) then rotations about y (rot[1]), x (rot[0]) and z (rot[2]) in degrees.
+/// Returns false (appending nothing) if the vertices would overflow u16 indices.
+pub fn append_mesh_indexed(
+	out_verts: &mut Vec<MeshVertex>,
+	out_indices: &mut Vec<u16>,
+	m: &Mesh,
+	pos: [f32; 3],
+	rot: [f32; 3],
+) -> bool {
+	if out_verts.len() + m.vertices.len() > u16::MAX as usize {
+		return false;
+	}
+	let base = out_verts.len() as u16;
+	let (sz, cz) = (rot[2] * PI / 180.0).sin_cos();
+	let (sx, cx) = (rot[0] * PI / 180.0).sin_cos();
+	let (sy, cy) = (rot[1] * PI / 180.0).sin_cos();
+	for v in &m.vertices {
+		let (mut x, mut y, mut z) = (v.x, v.y, v.z);
+		let (nx, ny) = (x * cz - y * sz, x * sz + y * cz);
+		x = nx;
+		y = ny;
+		let (ny, nz) = (y * cx - z * sx, y * sx + z * cx);
+		y = ny;
+		z = nz;
+		let (nx, nz) = (x * cy + z * sy, -x * sy + z * cy);
+		out_verts.push(MeshVertex {
+			x: pos[0] + nx,
+			y: pos[1] + y,
+			z: pos[2] + nz,
+			u: v.u,
+			v: v.v,
+			colour: v.colour,
+			..Default::default()
+		});
+	}
+	out_indices.extend(m.indices.iter().map(|&i| base + i));
+	true
+}
 
 /// One road list as an indexed mesh; None if its vertices overflow u16 indices.
 fn chunk_list_mesh(list: &[RoadQuad]) -> Option<Rc<Mesh>> {
