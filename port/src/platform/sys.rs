@@ -457,17 +457,11 @@ fn map_mouse(s: &State, x: &mut i32, y: &mut i32) {
 	if s.gl_context.is_null() {
 		return; // SDL_RenderSetLogicalSize already did it
 	}
-	// In the browser the events arrive in drawing-buffer pixels (the page caps the
-	// buffer at 800x600 while SDL's window size stays the CSS size), so map from there.
-	#[cfg(target_os = "emscripten")]
-	let (w, h) = drawable_size(s);
-	#[cfg(not(target_os = "emscripten"))]
-	let (w, h) = {
-		let (mut w, mut h) = (0, 0);
-		// SAFETY: the window exists while there is a GL context.
-		unsafe { SDL_GetWindowSize(s.window, &mut w, &mut h) };
-		(w, h)
-	};
+	// SDL mouse events are in window (CSS) pixels, even in the browser where the
+	// drawing buffer is capped smaller (drawable_size); map from the window size.
+	let (mut w, mut h) = (0, 0);
+	// SAFETY: the window exists while there is a GL context.
+	unsafe { SDL_GetWindowSize(s.window, &mut w, &mut h) };
 	let r = fit_4_3(w, h);
 	*x = if r.w != 0 { (*x - r.x) * SCREEN_W / r.w } else { 0 };
 	*y = if r.h != 0 { (*y - r.y) * SCREEN_H / r.h } else { 0 };
