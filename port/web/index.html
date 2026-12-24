@@ -202,11 +202,18 @@ let syncQueued = false;
 function sync() {
   // Serialize syncfs calls: Emscripten allows only one at a time, and a second call
   // made while one is running must still write the newest saves before the page closes.
+  // The chain must never reject: one failed sync (e.g. the DB closing at unload) must
+  // not wedge every later save, including the one onExit waits for.
   if (syncQueued) return syncChain;
   syncQueued = true;
-  syncChain = syncChain.then(() => new Promise(resolve => {
+  syncChain = syncChain.catch(() => {}).then(() => new Promise(resolve => {
     syncQueued = false;
-    FS.syncfs(false, err => { if (err) log('storage: ' + err); resolve(); });
+    try {
+      FS.syncfs(false, err => { if (err) log('storage: ' + err); resolve(); });
+    } catch (e) {
+      log('storage: ' + e);
+      resolve();
+    }
   }));
   return syncChain;
 }
@@ -406,7 +413,7 @@ $('play').onclick = async () => {
       status('Storing the game files in this browser…');
       await sync();
     } catch (e) {
-      rm(DISC);
+      try { rm(DISC); } catch (_) {}
       status('Could not unpack the CD image: ' + (e.message || e), true);
       log('unpack: ' + (e.stack || e));
       discFile = null;

@@ -297,7 +297,10 @@ impl Car {
 	pub fn place_at(&mut self, world: &CollisionWorld, p: &[f32; 3], y: f32) {
 		self.pos = *p;
 		self.yaw = y;
-		self.chunk = world.nearest_chunk(self.pos[0], self.pos[2], self.chunk);
+		// A teleport (respawn, spawn): search every chunk, not the neighbourhood of the
+		// old one — at a hairpin the lane may belong to a chunk far away in the ring, and
+		// grounding the car against the wrong chunks lets it fall through the road.
+		self.chunk = world.nearest_chunk(self.pos[0], self.pos[2], -1);
 		if let Some(hit) = world.ground(self.pos[0], self.pos[2], self.pos[1] + 20.0, self.chunk) {
 			self.pos[1] = hit.y;
 		}
