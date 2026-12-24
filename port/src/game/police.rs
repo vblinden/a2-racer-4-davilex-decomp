@@ -43,6 +43,8 @@ pub struct PoliceRules {
 	pub give_up_chunks: i32,
 	pub cops_per_player: i32,
 	pub cops_per_racer: i32,
+	/// intel.ini [VIOLATIONS] speed limits (km/h) for the zone triggers 4, 5, 6, 8.
+	pub zones: [f32; 4],
 }
 
 impl Default for PoliceRules {
@@ -55,6 +57,7 @@ impl Default for PoliceRules {
 			give_up_chunks: 20,
 			cops_per_player: 4,
 			cops_per_racer: 1,
+			zones: [50.0, 70.0, 100.0, 0.0],
 		}
 	}
 }
@@ -87,7 +90,8 @@ impl PoliceRules {
 				let mut k = 0;
 				while k + 1 < f.len() {
 					if let Some(a) = action_named(&f[k]) {
-						t.steps.push((a, f32::max(0.5, atof(&f[k + 1]) as f32)));
+						// The original truncates the seconds to int (ai_cops.cpp).
+						t.steps.push((a, atof(&f[k + 1]) as i32 as f32));
 					}
 					k += 2;
 				}
@@ -115,6 +119,12 @@ impl PoliceRules {
 			self.cops_per_player =
 				intel.get_int("GENERAL", if hard { "CopsPerPlayerHard" } else { "CopsPerPlayerEasy" }, 4);
 			self.cops_per_racer = intel.get_int("GENERAL", "CopsPerRacer", 1);
+			self.zones = [
+				intel.get_int("VIOLATIONS", "MaxSpeed60", 50) as f32,
+				intel.get_int("VIOLATIONS", "MaxSpeed80", 70) as f32,
+				intel.get_int("VIOLATIONS", "MaxSpeed120", 100) as f32,
+				intel.get_int("VIOLATIONS", "NoMaxSpeed", 0) as f32,
+			];
 		}
 	}
 
@@ -142,10 +152,21 @@ impl Default for CopPlan {
 }
 
 impl CopPlan {
-	/// Picks a tactic at random from the list.
+	/// Picks a tactic at random: the kind's list 75% of the time, the Default
+	/// list the rest (ai_cops.cpp FUN_00407730: rand % 100 < 75).
 	pub fn begin(&mut self, rules: &PoliceRules, choice: &[i32], rnd: &mut u32) {
 		*rnd = rnd.wrapping_mul(1103515245).wrapping_add(12345);
-		self.tactic = if choice.is_empty() { -1 } else { choice[(*rnd >> 16) as usize % choice.len()] };
+		let want_kind = *rnd % 100 < 75;
+		let default = rules.for_kind("default");
+		let list = if want_kind && !choice.is_empty() {
+			choice
+		} else if !default.is_empty() {
+			default
+		} else {
+			choice
+		};
+		*rnd = rnd.wrapping_mul(1103515245).wrapping_add(12345);
+		self.tactic = if list.is_empty() { -1 } else { list[(*rnd >> 16) as usize % list.len()] };
 		self.step = 0;
 		self.left = if self.tactic >= 0 { rules.tactics[self.tactic as usize].steps[0].1 } else { 0.0 };
 		self.side = if (*rnd >> 20) & 1 != 0 { 1 } else { -1 };
@@ -194,9 +215,10 @@ mod tests {
 		let mut plan = CopPlan::default();
 		let mut rnd = 1u32;
 		plan.begin(&rules, &choice, &mut rnd);
-		assert_eq!(rnd, 1103527590);
+		assert_eq!(rnd, 2524885223);
 		if !choice.is_empty() {
-			assert!(choice.contains(&plan.tactic));
+			// 75% the kind's list, else the Default list.
+			assert!(choice.contains(&plan.tactic) || rules.for_kind("default").contains(&plan.tactic));
 			for _ in 0..1000 {
 				plan.action(&rules, &choice, 0.1, &mut rnd);
 			}

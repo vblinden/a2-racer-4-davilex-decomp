@@ -11,7 +11,7 @@ use crate::engine::mesh::Mesh;
 use crate::engine::overlay::Overlay;
 use crate::engine::render::{Renderer, gl_look_at, gl_mult_world, gl_perspective, gl_rotate};
 use crate::engine::texture::TextureManager;
-use crate::game::ai_driver::{AiDriver, AiObstacle, skill_factor};
+use crate::game::ai_driver::{AiDriver, AiObstacle, corner_coeff};
 use crate::game::car::{Car, CarInput, CarSpec};
 use crate::game::language::*;
 use crate::game::loose_objects::LooseObjects;
@@ -992,14 +992,12 @@ struct Racer {
 	light: f32,
 	/// its engine heard by the player
 	engine_voice: i32,
-	/// ai_racer.cpp, opponent.ini IRRITATING: bumped by the player it gets irritated
-	/// (IrritationBashIncrement, falling off), and past the threshold goes after it for a
-	/// while (STATE_IRRITATING).
+	/// ai_racer.cpp, opponent.ini IRRITATING: just ahead of the player it turns on
+	/// the player (positional entry/exit). `revenge` > 0 is that state.
 	irritating: bool,
-	irritation: f32,
 	revenge: f32,
-	/// its opponent.ini skill, before intel.ini's catch-up
-	base_skill: f32,
+	/// Speed limit from the last speed-zone trigger crossed (km/h; 0 = none set).
+	zone_limit: f32,
 	/// last frame's, for the communicator
 	was_police: i32,
 	/// ahead of the player last frame (1), behind (0), unknown
@@ -1046,9 +1044,8 @@ impl Default for Racer {
 			light: 255.0,
 			engine_voice: 0,
 			irritating: false,
-			irritation: 0.0,
 			revenge: 0.0,
-			base_skill: 1.0,
+			zone_limit: 0.0,
 			was_police: Racer::NONE,
 			was_ahead: -1,
 			safe: Vec::new(),
@@ -1531,10 +1528,29 @@ fn break_sound(sound: &mut RaceSound, rnd: &mut u32) {
 	sound.effect(NAMES[(random(rnd) % 4) as usize], 1.0);
 }
 
-fn position_of(racers: &[Racer], who: usize) -> i32 {
+fn position_of(racers: &[Racer], who: usize, track: &Track) -> i32 {
+	let me = &racers[who];
 	let mut p = 1;
 	for (i, o) in racers.iter().enumerate() {
-		if i != who && o.racing() && o.score() > racers[who].score() {
+		if i == who || !o.racing() {
+			continue;
+		}
+		let ahead = if o.score() > me.score() {
+			true
+		} else if o.score() == me.score() {
+			// Equal progress: the other counts as ahead unless it is behind me
+			// along my chunk's way (FUN_00412130's dot test).
+			let n = track.road.chunks.len() as i32;
+			let c = ((me.car.chunk % n) + n) % n;
+			let a = track.road_centre(c);
+			let b = track.road_centre(c + 1);
+			let dx = o.car.pos[0] - me.car.pos[0];
+			let dz = o.car.pos[2] - me.car.pos[2];
+			(b[0] - a[0]) * dx + (b[2] - a[2]) * dz >= 0.0
+		} else {
+			false
+		};
+		if ahead {
 			p += 1;
 		}
 	}
@@ -1704,6 +1720,19 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			catch_up_far_chunks = inn.get_int("GENERAL", "CatchUpFarChunk", 40);
 		}
 	}
+	// opponent.ini [Level <league>] DISTANCE01..: the league-2 catch-up's
+	// per-position maximum gaps between consecutive racers.
+	let mut distances: Vec<i32> = Vec::new();
+	{
+		let sec = format!("Level {}", opt.league);
+		for j in 0..10 {
+			let v = opp.get_int(&sec, &format!("DISTANCE{}{}", j, j + 1), -1);
+			if v < 0 {
+				break;
+			}
+			distances.push(v);
+		}
+	}
 	let mut supercop_front = 12;
 	let mut supercop_rear = 8;
 	let mut supercop_cheat_far = 10;
@@ -1752,8 +1781,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			// opponent.ini [Racer <n> Level <difficulty>] <stage>= behaviour, skill, ...
 			let b =
 				split_fields(&opp.get(&format!("Racer {} Level {}", entry, difficulty), &opt.stage.to_string()), ',');
-			rc.ai.skill = if player { 1.0 } else { skill_factor(if b.len() > 1 { &b[1] } else { "NORMAL" }) };
-			rc.base_skill = rc.ai.skill;
+			rc.ai.corner = if player { 1.0 / 19.0 } else { corner_coeff(if b.len() > 1 { &b[1] } else { "NORMAL" }) };
 			rc.irritating = !b.is_empty() && b[0] == "IRRITATING";
 			racers.push(rc);
 		}
@@ -2309,7 +2337,6 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 	let mut warning_left = 0.0f32;
 	let mut warning_cop: Option<usize> = None;
 	let mut stuck_time = 0.0f32;
-	let mut wrong_time = 0.0f32;
 	let reset_wait = gi.get_int("PLAYER", "RESETWAITTIME", 10) as f32;
 	let mut comm_chunk = -1;
 	let mut comm_start_said = false;
@@ -2595,7 +2622,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					ci.turbo = player_in.turbo;
 				}
 				// STATE_TOTAL_LOSS: a wrecked computer car lets go of everything.
-				if !rc.player && rc.damage >= 1100.0 {
+				if !rc.player && rc.damage >= 1099.0 {
 					ci.throttle = 0.0;
 					ci.brake = 0.0;
 					ci.steer = 0.0;
@@ -2659,7 +2686,6 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 						}
 						let o_mass = racers[oi].car.spec.mass;
 						let o_traffic = racers[oi].traffic;
-						let o_irritating = racers[oi].irritating;
 						let o_police = racers[oi].police;
 						let o_entry = racers[oi].entry;
 						let phase0 = racers[0].rules.phase;
@@ -2680,9 +2706,6 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 						}
 						if me_player && !o_traffic && v > 2.0 {
 							sound.effect("RACER_COLLISION", 0.6);
-						}
-						if me_player && o_irritating && v > 3.0 {
-							racers[oi].irritation += 30.0;
 						}
 						// ai_racer.cpp: a racer bumped by the player has its say.
 						if me_player && !o_traffic && o_police == Racer::NONE && o_entry < 5 && v > 2.0 {
@@ -3092,7 +3115,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 						}
 					}
 					62 => {
-						let cat = format!("~game_position_{:02}", position_of(&racers, 0).clamp(1, 5));
+						let cat = format!("~game_position_{:02}", position_of(&racers, 0, &track).clamp(1, 5));
 						comm.post(&cat, -1, clock);
 					}
 					63 => comm.post("~call_for_backup", -1, clock),
@@ -3151,52 +3174,88 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			comm_damage_said = true;
 		}
 		comm.update(clock, frame_dt, &mut sound);
-		// The rivals: irritation falling off, revenge once past it; intel.ini's catch-up
-		// (not on hard): with the player over CatchUpSpeed, a rival more than
-		// CatchUpClose / CatchUpFar chunks ahead of it loses that much of its speed.
+		// The rivals: IRRITATING is positional (ai_cfun.cpp: just ahead of the player
+		// by chunk and race position it turns on the player, and stays turned while
+		// 0 < diff < 6 ahead); catch-up is by league (ai_carc.cpp FUN_00403490): with
+		// the player over CatchUpSpeed, a rival too far ahead is capped at the
+		// player's speed minus the intel.ini penalty (league 2: within DISTANCE of
+		// the racer ahead instead).
 		{
 			let car_speed = racers[0].car.speed_kmh();
 			let progress = racers[0].rules.progress;
-			for rc in racers.iter_mut() {
+			let n = track.road.chunks.len() as i32;
+			let player_chunk = racers[0].car.chunk;
+			let positions: Vec<i32> = (0..racers.len()).map(|i| position_of(&racers, i, &track)).collect();
+			let infos: Vec<(f32, f32)> = racers.iter().map(|r| (r.rules.progress, r.car.speed_kmh())).collect();
+			for (idx, rc) in racers.iter_mut().enumerate() {
 				if rc.player || !rc.racing() {
 					continue;
 				}
-				rc.irritation = 0.0f32.max(rc.irritation - 10.0 * frame_dt);
-				if rc.irritation > 50.0 && rc.revenge <= 0.0 {
-					rc.revenge = 4.0;
-					rc.irritation = 0.0;
+				if rc.irritating {
+					let mut diff = ((rc.car.chunk - player_chunk) % n + n) % n;
+					if diff > n / 2 {
+						diff -= n;
+					}
+					let ahead_of_player = positions[idx] < positions[0];
+					let on = if rc.revenge > 0.0 {
+						diff > 0 && diff < 6 && ahead_of_player
+					} else {
+						diff > -2 && diff < 8 && ahead_of_player
+					};
+					rc.revenge = if on { 1.0 } else { 0.0 };
+				} else {
+					rc.revenge = 0.0;
 				}
-				rc.revenge = 0.0f32.max(rc.revenge - frame_dt);
-				let mut penalty = 0.0f32;
-				if difficulty < 2 && car_speed > catch_up_speed {
-					let ahead = (rc.rules.progress - progress) as i32;
-					if ahead > catch_up_far_chunks {
-						penalty = catch_up_far[difficulty as usize];
-					} else if ahead > catch_up_close_chunks[difficulty as usize] {
-						penalty = catch_up_close[difficulty as usize];
+				let mut cap = f32::INFINITY;
+				if opt.league < 2 {
+					if car_speed > catch_up_speed {
+						let ahead = (rc.rules.progress - progress) as i32;
+						let li = opt.league as usize;
+						let pen = if ahead > catch_up_far_chunks {
+							catch_up_far[li]
+						} else if ahead > catch_up_close_chunks[li] {
+							catch_up_close[li]
+						} else {
+							0.0
+						};
+						if pen > 0.0 {
+							cap = ((car_speed - pen) / 3.6).max(40.0 / 3.6);
+						}
+					}
+				} else if positions[idx] < positions[0] && positions[idx] >= 2 {
+					if let Some(ai) = positions.iter().position(|&p| p == positions[idx] - 1) {
+						let (aprogress, aspeed) = infos[ai];
+						let di = (positions[idx] - 2) as usize;
+						if aspeed >= 80.0
+							&& di < distances.len()
+							&& aprogress - rc.rules.progress < distances[di] as f32
+						{
+							cap = (aspeed - 20.0) / 3.6;
+						}
 					}
 				}
-				rc.ai.skill = rc.base_skill * (1.0 - penalty / 100.0);
+				rc.ai.cap = cap;
 			}
 		}
 		if phase0 == RaceRules::RACING {
 			let car = &racers[0].car;
 			stuck_time = if car.speed_kmh() < 5.0 { stuck_time + frame_dt } else { 0.0 };
-			// Against the road's way: the next chunk behind the car.
+			// Against the road's way (Car_main.cpp FUN_00429360): an instantaneous
+			// heading check against the way's direction, no timer or speed test;
+			// the sign blinks with the clock's fractional part past 0.4.
 			let nc = (car.chunk + 1) % track.road.chunks.len() as i32;
 			let a = &track.road.chunks[car.chunk.max(0) as usize].pos;
 			let b = &track.road.chunks[nc as usize].pos;
 			let rx = b[0] - a[0];
 			let rz = b[2] - a[2];
 			let rl = (rx * rx + rz * rz).sqrt();
-			let along = if rl > 0.0 { (car.vel[0] * rx + car.vel[2] * rz) / rl } else { 0.0 };
-			wrong_time = if along < -3.0 { wrong_time + frame_dt } else { 0.0 };
+			let dot = if rl > 0.0 { (car.yaw.sin() * rx + car.yaw.cos() * rz) / rl } else { 1.0 };
+			hud.wrong_way = dot < 0.0 && (clock - clock.floor()) > 0.4;
 		} else {
 			stuck_time = 0.0;
-			wrong_time = 0.0;
+			hud.wrong_way = false;
 		}
 		hud.reset_prompt = stuck_time > reset_wait;
-		hud.wrong_way = wrong_time > 1.5;
 		hud.frame_dt = frame_dt;
 		// A lap done (Tr_finis.cpp): its time against the track's record.
 		{
@@ -3228,7 +3287,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			let mut field: Vec<(usize, i32)> = Vec::new();
 			for (ri, rc) in racers.iter().enumerate() {
 				if !rc.traffic && rc.police == Racer::NONE {
-					field.push((ri, position_of(&racers, ri)));
+					field.push((ri, position_of(&racers, ri, &track)));
 				}
 			}
 			field.sort_by_key(|x| x.1);
@@ -3365,9 +3424,26 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				}
 			}
 		}
-		// The police (ai_cops.cpp): a waiting car sets off after a racer coming by fast
-		// (at most CopsPerPlayer after the player, CopsPerRacer after each computer racer);
-		// it gives up after ChaseTime, left GiveUpDist chunks behind, or far off.
+		// The police (ai_cops.cpp): a waiting car sets off after a racer 2 chunks
+		// behind it at or over that racer's speed-zone limit (at most CopsPerPlayer
+		// after the player, CopsPerRacer after each computer racer); it gives up
+		// when the chunk gap passes 50 either way.
+		// Speed zones first (FUN_00412270): triggers 4, 5, 6, 8 set a racer's limit.
+		for r in racers.iter_mut() {
+			if r.car.chunk >= 0 {
+				let ch = &track.road.chunks[r.car.chunk as usize];
+				for t in [ch.a, ch.b] {
+					let lim = match t {
+						4 => police_rules.zones[0],
+						5 => police_rules.zones[1],
+						6 => police_rules.zones[2],
+						8 => police_rules.zones[3],
+						_ => continue,
+					};
+					r.zone_limit = lim;
+				}
+			}
+		}
 		for ri in 0..racers.len() {
 			if racers[ri].police == Racer::NONE || racers[ri].hidden || racers[ri].on_path {
 				continue;
@@ -3395,7 +3471,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					if supercop_cheat && behind > supercop_cheat_far && behind < n / 2 {
 						rc.car.place(&world, &track, ((car_chunk - supercop_cheat_put) % n + n) % n, 0.0);
 					}
-					if rc.damage >= 1100.0 {
+					if rc.damage >= 1099.0 {
 						rc.police = Racer::GAVE_UP;
 						comm.post("~knock_out", -1, clock);
 					}
@@ -3403,15 +3479,16 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				}
 			}
 			if racers[ri].police == Racer::WAITING && !racers[ri].supercop && phase0 == RaceRules::RACING {
+				// FUN_00412e20: the racer exactly 2 chunks behind the cop, at or over
+				// its zone limit.
+				let want = ((racers[ri].car.chunk - 2) % n + n) % n;
 				for i in 0..racers.len() {
 					let t = &racers[i];
 					if !t.racing() || t.arrested || t.rules.phase != RaceRules::RACING {
 						continue;
 					}
-					let ex = racers[ri].car.pos[0] - t.car.pos[0];
-					let ez = racers[ri].car.pos[2] - t.car.pos[2];
 					let limit = if t.player { police_rules.cops_per_player } else { police_rules.cops_per_racer };
-					if ex * ex + ez * ez < 150.0 * 150.0 && t.car.speed_kmh() > 60.0 && chasing(&racers, i) < limit {
+					if t.car.chunk == want && t.car.speed_kmh() >= t.zone_limit && chasing(&racers, i) < limit {
 						let rc = &mut racers[ri];
 						rc.police = Racer::CHASING;
 						rc.target = i;
@@ -3422,21 +3499,19 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				}
 			}
 			let ti = racers[ri].target;
-			let t_pos = racers[ti].car.pos;
 			let t_chunk = racers[ti].car.chunk;
 			let t_arrested = racers[ti].arrested;
 			let t_phase = racers[ti].rules.phase;
 			let rc = &mut racers[ri];
-			let dx = rc.car.pos[0] - t_pos[0];
-			let dz = rc.car.pos[2] - t_pos[2];
-			let d = (dx * dx + dz * dz).sqrt();
 			if rc.police == Racer::CHASING {
 				rc.chase_time += frame_dt;
-				let behind = ((t_chunk - rc.car.chunk) % n + n) % n;
-				let lost = !rc.supercop
-					&& (d > 3000.0
-						|| rc.chase_time > police_rules.chase_time
-						|| (behind > police_rules.give_up_chunks && behind < n / 2));
+				// Give up when the chunk gap to the target passes 50 either way
+				// (ai_cfun.cpp FUN_00405590); no chase-time limit in the new AI.
+				let mut diff = ((t_chunk - rc.car.chunk) % n + n) % n;
+				if diff > n / 2 {
+					diff -= n;
+				}
+				let lost = !rc.supercop && diff.abs() > 50;
 				if lost || phase0 != RaceRules::RACING || t_arrested || t_phase != RaceRules::RACING {
 					rc.police = Racer::GAVE_UP;
 				}
@@ -3518,9 +3593,25 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				racers[cop].police = Racer::GAVE_UP;
 			}
 		}
-		for rc in racers.iter_mut() {
-			if rc.police == Racer::GAVE_UP {
-				rc.ai.skill = 0.4;
+		// A cop that gave up drives like traffic (50 km/h cap) and is gone once it
+		// falls well behind the player.
+		{
+			let pc = racers[0].car.chunk;
+			for rc in racers.iter_mut() {
+				if rc.police == Racer::GAVE_UP {
+					rc.ai.cap = 50.0 / 3.6;
+					let mut behind = ((pc - rc.car.chunk) % n + n) % n;
+					if behind > n / 2 {
+						behind -= n;
+					}
+					if behind > 25 {
+						rc.hidden = true;
+						if rc.siren != 0 {
+							sound.stop_voice(rc.siren);
+							rc.siren = 0;
+						}
+					}
+				}
 			}
 		}
 		// Traffic: new cars out of sight, old ones gone when far behind.
@@ -3539,7 +3630,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				}
 				if !(-12..=40).contains(&d) {
 					rc.car.chunk = -999; // gone
-				} else if rc.ai.skill > 0.0 {
+				} else if !rc.ai.against {
 					with += 1;
 				} else {
 					against += 1;
@@ -3579,10 +3670,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					t.model = models.entry(spec.animation.clone()).or_default().clone();
 					let q = &track.drive[dn.next as usize].pos;
 					t.car.place_at(&world, &dn.pos, (q[0] - dn.pos[0]).atan2(q[2] - dn.pos[2]));
-					// A steady 45..60 km/h (stored as a share of the car's top speed; negative
-					// marks a car coming the other way, for the counts).
-					let cruise = (45.0 + (random(&mut rnd) % 16) as f32) / spec.top_speed.max(50.0);
-					t.ai.skill = if go_with { cruise } else { -cruise };
+					// Traffic cruise is a flat 50 km/h cap (MaxSpeed60, ai_nwtrf.cpp).
+					t.ai.cap = 50.0 / 3.6;
+					t.ai.against = !go_with;
 					t.ai.node = i as i32;
 					t.rules.phase = RaceRules::RACING;
 					t.car.vel[0] = t.car.yaw.sin() * 10.0;
@@ -3628,7 +3718,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				car.speed_kmh(),
 				car.gear,
 				racers[0].rules.lap,
-				position_of(&racers, 0),
+				position_of(&racers, 0, &track),
 				cars,
 				chasing,
 				cops,
@@ -3979,7 +4069,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		hud.message_time = message_time;
 		hud.time_limit = time_limit;
 		hud.flashes = flashes;
-		let position = position_of(&racers, 0);
+		let position = position_of(&racers, 0, &track);
 		hud.draw(&r, &racers[0].rules, &racers[0].car, position, field_size, if comm_on { Some(&comm) } else { None });
 		sys_gl_end_frame();
 	}
@@ -4038,7 +4128,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		} else {
 			"not finished"
 		},
-		position_of(&racers, 0),
+		position_of(&racers, 0, &track),
 		field_size,
 		format_time(rules.time)
 	);

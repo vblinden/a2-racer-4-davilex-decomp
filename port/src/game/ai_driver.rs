@@ -32,8 +32,13 @@ pub struct AiObstacle {
 
 #[derive(Clone)]
 pub struct AiDriver {
-	/// fraction of the top speed it aims for
-	pub skill: f32,
+	/// Corner-speed coefficient (ai_carc.cpp FUN_00403440): its corner limit is
+	/// 60 - aim_angle_1024ths * corner, in the original's internal speed units.
+	pub corner: f32,
+	/// Speed cap in m/s, on top of the car's top speed (catch-up, traffic cruise).
+	pub cap: f32,
+	/// Traffic only: it drives against the race's way.
+	pub against: bool,
 	/// the drive map node it is heading for
 	pub node: i32,
 	pub stuck: f32,
@@ -53,7 +58,9 @@ pub struct AiDriver {
 impl Default for AiDriver {
 	fn default() -> Self {
 		AiDriver {
-			skill: 0.9,
+			corner: 1.0 / 17.0,
+			cap: f32::INFINITY,
+			against: false,
 			node: -1,
 			stuck: 0.0,
 			reverse: 0.0,
@@ -65,15 +72,16 @@ impl Default for AiDriver {
 	}
 }
 
-/// opponent.ini skill words to a speed fraction.
-pub fn skill_factor(w: &str) -> f32 {
+/// opponent.ini skill words to the corner-speed coefficient (ai_carc.cpp
+/// FUN_00403440: NOVICE 1/15, NORMAL 1/17, SKILLED (and default) 1/19).
+pub fn corner_coeff(w: &str) -> f32 {
 	if w == "NOVICE" {
-		return 0.86;
+		return 1.0 / 15.0;
 	}
 	if w == "SKILLED" {
-		return 0.98;
+		return 1.0 / 19.0;
 	}
-	0.93
+	1.0 / 17.0
 }
 
 impl AiDriver {
@@ -244,8 +252,13 @@ impl AiDriver {
 			turn += remainderf(h2 - h1, 2.0 * PI).abs();
 			a = b;
 		}
-		let v_top = car.spec.top_speed / 3.6 * self.skill.abs();
-		let v_bend = 10.0 + 30.0 / (1.0 + turn * 2.5);
+		let v_top = (car.spec.top_speed / 3.6).min(self.cap);
+		// Corner limit (FUN_00403440): 60 - angle * corner in internal units
+		// (km/h * 0.25), the angle capped at 500/1024 of a turn — here the larger
+		// of the aim error and the bend ahead over the lookahead.
+		let x_aim = (d.abs() * 1024.0 / (2.0 * PI)).min(500.0);
+		let x_turn = (turn * 1024.0 / (2.0 * PI)).min(500.0);
+		let v_bend = ((60.0 - x_aim.max(x_turn) * self.corner) * 4.0 / 3.6).max(0.0);
 		let mut target = v_top.min(v_bend);
 		if swerve && close {
 			target = target.min(15.0);
@@ -272,13 +285,14 @@ impl AiDriver {
 		inp.throttle = if speed < target { 1.0 } else { 0.0 };
 		inp.brake = if speed > target + 3.0 || (target < 0.5 && speed > 0.3) { 1.0 } else { 0.0 };
 
-		// Stuck (not waiting at a light): back out, steering the other way.
-		if speed < 1.0 && target > 1.0 {
+		// Stuck (not waiting at a light): back out, steering the other way. The
+		// original's BREAK_FREE threshold is 2.5 s below 8 km/h (2.0 internal).
+		if speed * 3.6 < 8.0 && target > 1.0 {
 			self.stuck += dt;
 		} else if self.reverse <= 0.0 {
 			self.stuck = 0.0;
 		}
-		if self.stuck > 1.5 && self.reverse <= 0.0 {
+		if self.stuck > 2.5 && self.reverse <= 0.0 {
 			self.reverse = 1.2;
 		}
 		if self.reverse > 0.0 {
@@ -316,7 +330,6 @@ impl AiDriver {
 		let tr = [tf[1], -tf[0]];
 		// Where the cop is, seen from the target: ahead of it (along) and to its right.
 		let along = -(dx * tf[0] + dz * tf[1]);
-		let across = -(dx * tr[0] + dz * tr[1]);
 		let lead = (dist / 300.0).min(1.0) * 0.8;
 		let mut tx = target.pos[0] + target.vel[0] * 10.0 * lead;
 		let mut tz = target.pos[2] + target.vel[2] * 10.0 * lead;
@@ -341,7 +354,10 @@ impl AiDriver {
 				tx += tf[0] * 70.0;
 				tz += tf[1] * 70.0;
 				aim_speed = their + ((70.0 - along) * 0.4).clamp(-20.0, 30.0);
-				block = action == CopAction::HANDBRAKE && along > 30.0 && across.abs() < 30.0;
+				// HANDBRAKE only once the cop is 2 chunks ahead (ai_cops.cpp).
+				let n = track.road.chunks.len() as i32;
+				let cdiff = ((car.chunk - target.chunk) % n + n) % n;
+				block = action == CopAction::HANDBRAKE && cdiff == 2;
 			}
 		}
 		// STATE_STOP_RACER, INIT_ARREST: the target (nearly) stopped, it pulls up beside it
@@ -371,12 +387,12 @@ impl AiDriver {
 			inp.brake = 1.0;
 			inp.steer = side_f;
 		}
-		if speed < 1.0 {
+		if speed < 8.0 {
 			self.stuck += dt;
 		} else if self.reverse <= 0.0 {
 			self.stuck = 0.0;
 		}
-		if self.stuck > 1.5 && self.reverse <= 0.0 && !block {
+		if self.stuck > 2.5 && self.reverse <= 0.0 && !block {
 			self.reverse = 1.0;
 		}
 		if self.reverse > 0.0 {
@@ -406,8 +422,8 @@ mod tests {
 
 	#[test]
 	fn skill_words() {
-		assert_eq!(skill_factor("NOVICE"), 0.86);
-		assert_eq!(skill_factor("NORMAL"), 0.93);
-		assert_eq!(skill_factor("SKILLED"), 0.98);
+		assert_eq!(corner_coeff("NOVICE"), 1.0 / 15.0);
+		assert_eq!(corner_coeff("NORMAL"), 1.0 / 17.0);
+		assert_eq!(corner_coeff("SKILLED"), 1.0 / 19.0);
 	}
 }
