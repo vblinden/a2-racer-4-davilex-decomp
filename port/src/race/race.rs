@@ -3688,8 +3688,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		let c = if car.chunk < 0 { 0 } else { car.chunk };
 		// game.ini [OPTIONS] visiblechunks=25, either way along the road.
 		for k in -25..=25 {
-			r.draw_chunk(&track.road.chunks[(((c + k) % n + n) % n) as usize], &road_tex);
+			r.draw_chunk_batched(&track.road.chunks[(((c + k) % n + n) % n) as usize], &road_tex);
 		}
+		r.flush_chunk_batch(&road_tex);
 		for (oi, o) in track.objects.iter().enumerate() {
 			if (police_on && (o.r#type == 9 || o.r#type == 28)) || o.r#type == 25 || loose.loose(oi) {
 				continue; // drawn as cars, as pick-ups, and where they were knocked to

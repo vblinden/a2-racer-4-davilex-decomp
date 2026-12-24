@@ -15,6 +15,12 @@ use crate::platform::gl::*;
 
 const PI: f32 = 3.14159265;
 
+#[derive(Default)]
+struct IndexedBatch {
+	verts: Vec<MeshVertex>,
+	indices: Vec<u16>,
+}
+
 pub struct Renderer<'a> {
 	pub textures: &'a TextureManager,
 	/// the camera, game coordinates
@@ -22,11 +28,18 @@ pub struct Renderer<'a> {
 	/// Road chunk lists as vertex-array meshes, built once (by chunk address) instead of
 	/// emitting every road vertex through immediate mode each frame.
 	chunk_cache: RefCell<BTreeMap<usize, [Option<Rc<Mesh>>; 4]>>,
+	/// Visible road chunks accumulated per texture list, drawn in four calls.
+	road_batch: RefCell<[IndexedBatch; 4]>,
 }
 
 impl<'a> Renderer<'a> {
 	pub fn new(textures: &'a TextureManager) -> Self {
-		Renderer { textures, eye: [0.0; 3], chunk_cache: RefCell::new(BTreeMap::new()) }
+		Renderer {
+			textures,
+			eye: [0.0; 3],
+			chunk_cache: RefCell::new(BTreeMap::new()),
+			road_batch: RefCell::new(Default::default()),
+		}
 	}
 
 	/// Binds a texture (0: none), with alpha testing for colour-keyed ones.
@@ -110,25 +123,102 @@ impl<'a> Renderer<'a> {
 		glDisableClientState(GL_VERTEX_ARRAY);
 	}
 
-	/// A chunk's four lists with the stage's road, grass, second grass and rail textures.
-	pub fn draw_chunk(&self, c: &RoadChunk, tex: &[u32; 4]) {
-		// Build (once) the vertex-array form of each list; None for a list too large for
-		// u16 indices, which falls back to immediate mode below.
-		let key = c as *const RoadChunk as usize;
-		{
-			let mut cache = self.chunk_cache.borrow_mut();
-			let entry = cache.entry(key).or_insert_with(|| [None, None, None, None]);
-			for l in 0..4 {
-				if !c.lists[l].is_empty() && entry[l].is_none() {
-					entry[l] = chunk_list_mesh(&c.lists[l]);
-				}
-			}
+	/// Draws indexed triangles from client arrays; the texture must already be bound.
+	pub fn draw_indexed(&self, verts: &[MeshVertex], indices: &[u16]) {
+		if indices.is_empty() {
+			return;
 		}
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glEnableClientState(GL_COLOR_ARRAY);
+		let v = verts.as_ptr() as *const u8;
+		let stride = size_of::<MeshVertex>() as GLsizei;
+		glColorPointer(4, GL_UNSIGNED_BYTE, stride, v.wrapping_add(offset_of!(MeshVertex, colour)) as *const c_void);
+		glVertexPointer(3, GL_FLOAT, stride, v.wrapping_add(offset_of!(MeshVertex, x)) as *const c_void);
+		glTexCoordPointer(2, GL_FLOAT, stride, v.wrapping_add(offset_of!(MeshVertex, u)) as *const c_void);
+		glDrawElements(GL_TRIANGLES, indices.len() as GLsizei, GL_UNSIGNED_SHORT, indices.as_ptr() as *const c_void);
+		glDisableClientState(GL_COLOR_ARRAY);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisableClientState(GL_VERTEX_ARRAY);
+	}
+
+	/// Appends a chunk's lists to the road batch (see flush_chunk_batch).
+	pub fn draw_chunk_batched(&self, c: &RoadChunk, tex: &[u32; 4]) {
+		let meshes = self.chunk_meshes(c);
+		let mut batch = self.road_batch.borrow_mut();
 		for l in 0..4 {
 			if c.lists[l].is_empty() {
 				continue;
 			}
-			let mesh = self.chunk_cache.borrow().get(&key).and_then(|e| e[l].clone());
+			let Some(mesh) = &meshes[l] else {
+				// Too large for u16 indices: flush this list, then draw it immediately.
+				if !batch[l].indices.is_empty() {
+					self.bind(tex[l]);
+					self.draw_indexed(&batch[l].verts, &batch[l].indices);
+					batch[l].verts.clear();
+					batch[l].indices.clear();
+				}
+				self.bind(tex[l]);
+				glBegin(GL_TRIANGLES);
+				for q in &c.lists[l] {
+					for &t in &q.tri {
+						let v = &q.v[t as usize];
+						let col = v.colour.to_ne_bytes();
+						glColor4ub(col[0], col[1], col[2], 255);
+						glTexCoord2f(v.u, v.v);
+						glVertex3f(v.x, v.y, v.z);
+					}
+				}
+				glEnd();
+				continue;
+			};
+			if batch[l].verts.len() + mesh.vertices.len() > 65000 {
+				self.bind(tex[l]);
+				self.draw_indexed(&batch[l].verts, &batch[l].indices);
+				batch[l].verts.clear();
+				batch[l].indices.clear();
+			}
+			let base = batch[l].verts.len() as u16;
+			batch[l].verts.extend_from_slice(&mesh.vertices);
+			batch[l].indices.extend(mesh.indices.iter().map(|&i| base + i));
+		}
+	}
+
+	/// Draws the accumulated road batch, one call per texture list.
+	pub fn flush_chunk_batch(&self, tex: &[u32; 4]) {
+		let mut batch = self.road_batch.borrow_mut();
+		for l in 0..4 {
+			if batch[l].indices.is_empty() {
+				continue;
+			}
+			self.bind(tex[l]);
+			self.draw_indexed(&batch[l].verts, &batch[l].indices);
+			batch[l].verts.clear();
+			batch[l].indices.clear();
+		}
+	}
+
+	/// The cached vertex-array meshes of a chunk's four lists (built on first use).
+	fn chunk_meshes(&self, c: &RoadChunk) -> [Option<Rc<Mesh>>; 4] {
+		let key = c as *const RoadChunk as usize;
+		let mut cache = self.chunk_cache.borrow_mut();
+		let entry = cache.entry(key).or_insert_with(|| [None, None, None, None]);
+		for l in 0..4 {
+			if !c.lists[l].is_empty() && entry[l].is_none() {
+				entry[l] = chunk_list_mesh(&c.lists[l]);
+			}
+		}
+		entry.clone()
+	}
+
+	/// A chunk's four lists with the stage's road, grass, second grass and rail textures.
+	pub fn draw_chunk(&self, c: &RoadChunk, tex: &[u32; 4]) {
+		let meshes = self.chunk_meshes(c);
+		for l in 0..4 {
+			if c.lists[l].is_empty() {
+				continue;
+			}
+			let mesh = meshes[l].clone();
 			if let Some(mesh) = mesh {
 				self.draw_mesh(&mesh, tex[l], None);
 				continue;
@@ -148,6 +238,13 @@ impl<'a> Renderer<'a> {
 		}
 	}
 }
+
+/// Appends a mesh's triangles (expanded) to `out`, transformed by translate(pos) then
+/// rotations about y (rot[1]), x (rot[0]) and z (rot[2]) in degrees — the race's object
+/// placement (glTranslatef + gl_rotate y, x, z).
+
+/// Appends a mesh indexed (shared vertices) to `out_verts`/`out_indices`, transformed like
+/// append_mesh. Returns false (appending nothing) if the vertices would overflow u16.
 
 /// One road list as an indexed mesh; None if its vertices overflow u16 indices.
 fn chunk_list_mesh(list: &[RoadQuad]) -> Option<Rc<Mesh>> {

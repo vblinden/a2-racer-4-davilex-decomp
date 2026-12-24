@@ -443,7 +443,7 @@ window.addEventListener('pagehide', () => { if (running) sync(); });
 var Module = {
   // Cache-bust the WASM so a browser that cached an older build cannot keep running a
   // stale (e.g. cropped) renderer after the page itself updated.
-  locateFile: path => path.endsWith('.wasm') ? path + '?v=20261224c' : path,
+  locateFile: path => path.endsWith('.wasm') ? path + '?v=20261224f' : path,
   canvas: $('canvas'),
   print: text => console.log(text),
   printErr: text => {
@@ -486,6 +486,6 @@ var Module = {
 };
 window.addEventListener('error', e => log(String(e.message)));
 </script>
-<script src="a2racer4.js?v=20261224c" async></script>
+<script src="a2racer4.js?v=20261224f" async></script>
 </body>
 </html>
