@@ -11,19 +11,21 @@
     --accent: #ffb000; --accent-text: #1a1200; --bad: #ff6b5b; --good: #6bd38a;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
   body {
     background: var(--bg); color: var(--text);
     font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
     display: flex; flex-direction: column; align-items: center;
   }
-  header { width: 100%; max-width: 960px; padding: 16px 16px 8px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  header { width: 100%; max-width: 1280px; padding: 12px 16px 8px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
   h1 { margin: 0; font-size: 22px; letter-spacing: .02em; }
   header span { color: var(--muted); font-size: 13px; }
   header a { color: var(--muted); margin-left: auto; font-size: 13px; }
-  main { width: 100%; max-width: 960px; padding: 0 16px 16px; }
-  #stage { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #000; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-  canvas { display: block; width: 100%; height: 100%; outline: none; }
+  main { width: 100%; max-width: 1280px; padding: 0 16px; display: flex; flex-direction: column; align-items: center; min-height: 0; }
+  #stage { position: relative; width: min(100%, calc((100vh - 105px) * 4 / 3)); max-width: 100%; aspect-ratio: 4 / 3; background: #000; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+  #stage:fullscreen { width: 100vw; height: 100vh; max-width: none; aspect-ratio: auto; border: 0; border-radius: 0; display: flex; align-items: center; justify-content: center; }
+  #stage:fullscreen canvas { width: min(100vw, 133.333vh); height: min(100vh, 75vw); }
   #setup {
     position: absolute; inset: 0; overflow: auto; padding: 24px;
     display: flex; flex-direction: column; justify-content: center; gap: 14px;
@@ -52,7 +54,7 @@
   input[type=file] { display: none; }
   #status { color: var(--muted); font-size: 13px; }
   #status.bad { color: var(--bad); }
-  #bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding-top: 10px; color: var(--muted); font-size: 13px; }
+  #bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: center; padding-top: 8px; color: var(--muted); font-size: 13px; width: 100%; max-width: 1280px; }
   #bar .keys { flex: 1; min-width: 14em; }
   pre#log { white-space: pre-wrap; max-height: 9em; overflow: auto; margin: 10px 0 0; font-size: 12px; color: var(--muted); }
   pre#log:empty { display: none; }
@@ -117,7 +119,6 @@ const log = text => { const l = $('log'); l.textContent += text + '\n'; l.scroll
 let discFile = null;
 let download = null;
 let running = false;
-let syncing = false;
 
 function exists(path) {
   try { FS.stat(path); return true; } catch (e) { return false; }
@@ -196,12 +197,18 @@ function mkdirs(path) {
   }
 }
 
+let syncChain = Promise.resolve();
+let syncQueued = false;
 function sync() {
-  return new Promise(resolve => {
-    if (syncing) return resolve();
-    syncing = true;
-    FS.syncfs(false, err => { syncing = false; if (err) log('storage: ' + err); resolve(); });
-  });
+  // Serialize syncfs calls: Emscripten allows only one at a time, and a second call
+  // made while one is running must still write the newest saves before the page closes.
+  if (syncQueued) return syncChain;
+  syncQueued = true;
+  syncChain = syncChain.then(() => new Promise(resolve => {
+    syncQueued = false;
+    FS.syncfs(false, err => { if (err) log('storage: ' + err); resolve(); });
+  }));
+  return syncChain;
 }
 
 function refresh() {
@@ -332,7 +339,7 @@ async function unpackDisc(src) {
   for (const r of records(top)) {
     if ((r[25] & 2) && name(r).toLowerCase() === 'data') {
       await unpack(rd32(r, 2), rd32(r, 10), DISC);
-      log('unpacked ' + files + ' files');
+      console.log('unpacked ' + files + ' files');
       return;
     }
   }
@@ -368,7 +375,12 @@ $('forget').onclick = async () => {
   refresh();
 };
 
-$('fullscreen').onclick = () => Module.requestFullscreen(false, false);
+$('fullscreen').onclick = () => {
+  Module.requestFullscreen?.(false, false);
+  $('canvas').focus();
+};
+document.addEventListener('fullscreenchange', () => $('canvas').focus());
+$('canvas').addEventListener('pointerdown', () => $('canvas').focus());
 
 $('play').onclick = async () => {
   $('play').disabled = true;
@@ -399,11 +411,17 @@ $('play').onclick = async () => {
 // Saves are written by the game whenever it likes; store them regularly.
 setInterval(() => { if (running) sync(); }, 3000);
 document.addEventListener('visibilitychange', () => { if (document.hidden && running) sync(); });
+window.addEventListener('pagehide', () => { if (running) sync(); });
 
 var Module = {
   canvas: $('canvas'),
   print: text => console.log(text),
-  printErr: text => { console.warn(text); log(text); },
+  printErr: text => {
+    // Emscripten always warns about its GL immediate-mode emulation; that is expected.
+    if (/^WARNING: using emscripten GL/.test(text)) return;
+    console.warn(text);
+    log(text);
+  },
   preRun: [() => {
     FS.mkdir(ROOT);
     FS.mount(IDBFS, {}, ROOT);
@@ -421,11 +439,20 @@ var Module = {
     $('setup').hidden = false;
     discFile = null;
     refresh();
-    $('play').hidden = true;
-    status(code === 0 ? 'The game has ended. Reload the page to play again.'
-      : 'The game stopped (see the messages below). Reload the page to try again.', code !== 0);
+    $('play').hidden = false;
+    $('play').textContent = 'Play again';
+    $('play').disabled = false;
+    $('play').onclick = () => location.reload();
+    status(code === 0 ? 'The game has ended.' : 'The game stopped (see the messages below).', code !== 0);
   },
-  onAbort: what => { status('The game crashed: ' + what, true); $('setup').hidden = false; },
+  onAbort: what => {
+    running = false;
+    status('The game crashed: ' + what, true);
+    $('setup').hidden = false;
+    $('play').hidden = false;
+    $('play').disabled = false;
+    $('play').onclick = () => location.reload();
+  },
 };
 window.addEventListener('error', e => log(String(e.message)));
 </script>

@@ -18,6 +18,7 @@ rustflags = [
 	"-C", "link-arg=-sINVOKE_RUN=0",
 	"-C", "link-arg=-sEXIT_RUNTIME",
 	"-C", "link-arg=-sENVIRONMENT=web",
+	"-C", "link-arg=--js-library=web/frame.js",
 	"-C", "link-arg=-sEXPORTED_RUNTIME_METHODS=callMain,FS,IDBFS",
 	"-C", "link-arg=-O3",
 ]

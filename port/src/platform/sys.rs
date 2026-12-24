@@ -78,7 +78,7 @@ pub type SysScreenshotFn = fn(&str);
 
 #[cfg(target_os = "emscripten")]
 unsafe extern "C" {
-	fn emscripten_sleep(ms: u32);
+	fn a2_wait_frame();
 }
 
 /// Events SDL makes from touches, and the script's clicks.
@@ -111,7 +111,6 @@ struct State {
 	held_until: [u32; 4],
 	pad: *mut SDL_GameController,
 	stick: *mut SDL_Joystick,
-	web_last: u32,
 }
 
 thread_local! {
@@ -137,7 +136,6 @@ thread_local! {
 		held_until: [0; 4],
 		pad: ptr::null_mut(),
 		stick: ptr::null_mut(),
-		web_last: 0,
 	}) };
 }
 
@@ -155,16 +153,15 @@ fn ticks() -> u32 {
 	unsafe { SDL_GetTicks() }
 }
 
-/// In the browser the game's loops hand control back after each frame (Asyncify), at
-/// most 60 a second, so that the page can draw and the events come in.
+/// In the browser the game's loops hand control back after each frame (Asyncify),
+/// waiting for the next animation frame so the picture is paced by the display's vsync
+/// instead of a drifting setTimeout.
 fn web_yield(s: &mut State) {
 	#[cfg(target_os = "emscripten")]
 	{
-		let now = ticks();
-		let due = s.web_last.wrapping_add(16);
+		let _ = s;
 		// SAFETY: Asyncify unwinds and rewinds the stack around this call.
-		unsafe { emscripten_sleep(if now < due && due - now <= 16 { due - now } else { 0 }) };
-		s.web_last = ticks();
+		unsafe { a2_wait_frame() };
 	}
 	#[cfg(not(target_os = "emscripten"))]
 	let _ = s;
@@ -488,6 +485,7 @@ pub fn sys_present(rgba: &[u32]) {
 				SDL_RenderCopy(s.renderer, s.texture, ptr::null(), ptr::null());
 				SDL_RenderPresent(s.renderer);
 			}
+			web_yield(s);
 			return;
 		}
 		let (w, h) = drawable_size(s);
@@ -844,11 +842,14 @@ pub fn sys_ticks() -> u32 {
 }
 
 pub fn sys_sleep(ms: u32) {
-	// SAFETY: plain SDL / Emscripten calls.
+	// In the browser, wait for the next animation frame instead of a timer sleep; the
+	// callers that draw already yield through sys_present, so the menu skips its sleep.
 	#[cfg(target_os = "emscripten")]
-	unsafe {
-		emscripten_sleep(ms)
-	};
+	{
+		let _ = ms;
+		// SAFETY: Asyncify unwinds and rewinds the stack around this call.
+		unsafe { a2_wait_frame() };
+	}
 	#[cfg(not(target_os = "emscripten"))]
 	unsafe {
 		SDL_Delay(ms)

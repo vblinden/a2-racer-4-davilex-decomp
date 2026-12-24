@@ -229,6 +229,44 @@ thread_local! {
 	static KNOCK_RND: Cell<u32> = const { Cell::new(1) };
 }
 
+/// The car's position last physics step, for drawing between fixed 10 ms steps (so a
+/// 60/120/144 Hz screen gets smooth motion instead of 100 Hz stepping).
+#[derive(Clone, Copy, Debug, Default)]
+struct CarPose {
+	pos: [f32; 3],
+	yaw: f32,
+	steer: f32,
+	wheel_spin: f32,
+}
+
+impl CarPose {
+	fn of(car: &Car) -> Self {
+		CarPose { pos: car.pos, yaw: car.yaw, steer: car.steer, wheel_spin: car.wheel_spin }
+	}
+}
+
+/// The car's axes for a yaw angle and up vector (Car::axes without a Car).
+fn axes_for(up: &[f32; 3], yaw: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+	let f = [yaw.sin(), 0.0, yaw.cos()];
+	let d = f[0] * up[0] + f[1] * up[1] + f[2] * up[2];
+	let mut forward = [0f32; 3];
+	let mut u = [0f32; 3];
+	for k in 0..3 {
+		forward[k] = f[k] - up[k] * d;
+	}
+	let l = (forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]).sqrt().max(1e-6);
+	for k in 0..3 {
+		forward[k] /= l;
+		u[k] = up[k];
+	}
+	let right = [
+		u[1] * forward[2] - u[2] * forward[1],
+		u[2] * forward[0] - u[0] * forward[2],
+		u[0] * forward[1] - u[1] * forward[0],
+	];
+	(right, u, forward)
+}
+
 fn draw_windows(
 	r: &Renderer,
 	w: &Mesh,
@@ -279,10 +317,10 @@ fn draw_windows(
 }
 
 /// tint: the car's light (0..1 each of R, G, B, and A), or None.
-fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, tint: Option<&[f32; 4]>) {
-	let (right, up, fwd) = car.axes();
+fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, tint: Option<&[f32; 4]>, pose: CarPose) {
+	let (right, up, fwd) = axes_for(&car.up, pose.yaw);
 	glPushMatrix();
-	gl_mult_world(&right, &up, &fwd, &car.pos);
+	gl_mult_world(&right, &up, &fwd, &pose.pos);
 	// A damageable car shows its phase's frame (5, 6, ..) for its body.
 	let pf = (5 + phase) as usize;
 	if pf < m.frames.len() && m.frames[pf].0.is_some() {
@@ -295,7 +333,7 @@ fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, ti
 		&& CAR_WINDOWS_ON.get()
 	{
 		if CAR_REFLECT_TEX.get() != 0 {
-			draw_windows(r, win, &right, &up, &fwd, &car.pos, tint);
+			draw_windows(r, win, &right, &up, &fwd, &pose.pos, tint);
 		} else {
 			r.draw_mesh(win, m.windows_tex, tint);
 		}
@@ -308,12 +346,12 @@ fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, ti
 				glPushMatrix();
 				glTranslatef(side as f32 * wp[axle][0], wp[axle][1] + 3.5, wp[axle][2]);
 				if axle == 0 {
-					gl_rotate(car.steer * 180.0 / PI, 0.0, 1.0, 0.0);
+					gl_rotate(pose.steer * 180.0 / PI, 0.0, 1.0, 0.0);
 				}
 				if side < 0 {
 					gl_rotate(180.0, 0.0, 1.0, 0.0);
 				}
-				gl_rotate((if side < 0 { -1.0 } else { 1.0 }) * car.wheel_spin * 180.0 / PI, 1.0, 0.0, 0.0);
+				gl_rotate((if side < 0 { -1.0 } else { 1.0 }) * pose.wheel_spin * 180.0 / PI, 1.0, 0.0, 0.0);
 				r.draw_mesh(wheel, m.wheel_tex, tint);
 				glPopMatrix();
 				side += 2;
@@ -974,6 +1012,11 @@ struct Racer {
 	/// clock of the last knock: 60 ms between two
 	last_hit: f32,
 	last_respawn: f32,
+	/// state before the current physics step, for drawing between steps
+	prev_pos: [f32; 3],
+	prev_yaw: f32,
+	prev_steer: f32,
+	prev_wheel_spin: f32,
 }
 
 impl Default for Racer {
@@ -1014,6 +1057,10 @@ impl Default for Racer {
 			phase: 0,
 			last_hit: -1.0,
 			last_respawn: -100.0,
+			prev_pos: [0.0; 3],
+			prev_yaw: 0.0,
+			prev_steer: 0.0,
+			prev_wheel_spin: 0.0,
 		}
 	}
 }
@@ -1023,6 +1070,28 @@ impl Racer {
 	const WAITING: i32 = 1;
 	const CHASING: i32 = 2;
 	const GAVE_UP: i32 = 3;
+
+	/// The car's drawn pose, interpolated between the last two physics steps; a jump
+	/// (respawn, teleport, path vehicle) draws the current pose instead.
+	fn pose(&self, alpha: f32) -> CarPose {
+		let cur = CarPose::of(&self.car);
+		if self.on_path || self.hidden {
+			return cur;
+		}
+		let dx = cur.pos[0] - self.prev_pos[0];
+		let dy = cur.pos[1] - self.prev_pos[1];
+		let dz = cur.pos[2] - self.prev_pos[2];
+		if dx * dx + dy * dy + dz * dz > 100.0 * 100.0 {
+			return cur;
+		}
+		let a = alpha.clamp(0.0, 1.0);
+		CarPose {
+			pos: [self.prev_pos[0] + dx * a, self.prev_pos[1] + dy * a, self.prev_pos[2] + dz * a],
+			yaw: self.prev_yaw + (cur.yaw - self.prev_yaw) * a,
+			steer: self.prev_steer + (cur.steer - self.prev_steer) * a,
+			wheel_spin: self.prev_wheel_spin + (cur.wheel_spin - self.prev_wheel_spin) * a,
+		}
+	}
 
 	/// FUN_00425310: one knock with impulse imp; true if it did damage.
 	fn hit(&mut self, t: &DamageTable, imp: f32, clock: f32, invulnerable: bool) -> bool {
@@ -1210,13 +1279,13 @@ fn update_pieces(
 
 /// The pieces in the car's frame: attached at pos (1 lower), bent at pos2 turned by rot
 /// (FUN_004a5a40: z, then x, then y).
-fn draw_pieces(r: &Renderer, rc: &Racer) {
+fn draw_pieces(r: &Renderer, rc: &Racer, pose: CarPose) {
 	if rc.pieces.is_empty() {
 		return;
 	}
-	let (right, up, fwd) = rc.car.axes();
+	let (right, up, fwd) = axes_for(&rc.car.up, pose.yaw);
 	glPushMatrix();
-	gl_mult_world(&right, &up, &fwd, &rc.car.pos);
+	gl_mult_world(&right, &up, &fwd, &pose.pos);
 	for p in &rc.pieces {
 		let Some(mesh) = &p.mesh else { continue };
 		if p.state == Piece::OFF {
@@ -2466,6 +2535,14 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		let obstacles = Rc::new(obstacles_v);
 		while acc >= STEP {
 			lights_red = LIGHT_CYCLE[light_step].0 != 0;
+			for rc in racers.iter_mut() {
+				if !rc.hidden && !rc.on_path {
+					rc.prev_pos = rc.car.pos;
+					rc.prev_yaw = rc.car.yaw;
+					rc.prev_steer = rc.car.steer;
+					rc.prev_wheel_spin = rc.car.wheel_spin;
+				}
+			}
 			for ri in 0..racers.len() {
 				if racers[ri].hidden || racers[ri].on_path {
 					continue;
@@ -2654,6 +2731,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			acc -= STEP;
 			clock += STEP;
 		}
+		let alpha = (acc / STEP).clamp(0.0, 1.0);
 		sound.engine(&racers[0].car, if autopilot { 1.0 } else { player_in.throttle });
 		// The other cars' engines (snd_main.cpp's sound sources; CAR_CFG.INI's engine
 		// sample, e.g. HOOG4): the four nearest within 600, pitched by their speed.
@@ -3545,40 +3623,42 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 
 		// The camera: behind and above, following smoothly; or the driver's view.
 		let car = &racers[0].car;
-		let (right, up, fwd) = car.axes();
+		let ppose = racers[0].pose(alpha);
+		let (right, up, fwd) = axes_for(&car.up, ppose.yaw);
 		let mut eye = [0.0f32; 3];
 		let mut target = [0.0f32; 3];
 		if let Some(wc) = warning_cop
 			&& warning_left > 0.0
 		{
 			// 0x43a690: from 40 beyond the cop, 30 up, at the player.
-			let wcar = &racers[wc].car;
-			let wx = wcar.pos[0] - car.pos[0];
-			let wz = wcar.pos[2] - car.pos[2];
+			let wpose = racers[wc].pose(alpha);
+			let wx = wpose.pos[0] - ppose.pos[0];
+			let wz = wpose.pos[2] - ppose.pos[2];
 			let wl = (wx * wx + wz * wz).sqrt().max(1.0);
-			eye[0] = wcar.pos[0] + wx / wl * 40.0;
-			eye[1] = wcar.pos[1] + 30.0;
-			eye[2] = wcar.pos[2] + wz / wl * 40.0;
-			target = [car.pos[0], car.pos[1] + 8.0, car.pos[2]];
+			eye[0] = wpose.pos[0] + wx / wl * 40.0;
+			eye[1] = wpose.pos[1] + 30.0;
+			eye[2] = wpose.pos[2] + wz / wl * 40.0;
+			target = [ppose.pos[0], ppose.pos[1] + 8.0, ppose.pos[2]];
 		} else if camera >= 2 {
 			let dir = if camera == 2 { &right } else { &fwd };
 			for i in 0..3 {
-				eye[i] = car.pos[i] + dir[i] * 45.0 + up[i] * 12.0;
-				target[i] = car.pos[i] + up[i] * 6.0;
+				eye[i] = ppose.pos[i] + dir[i] * 45.0 + up[i] * 12.0;
+				target[i] = ppose.pos[i] + up[i] * 6.0;
 			}
 		} else if camera == 0 {
-			let want = [car.pos[0] - car.yaw.sin() * 55.0, car.pos[1] + 22.0, car.pos[2] - car.yaw.cos() * 55.0];
+			let want =
+				[ppose.pos[0] - ppose.yaw.sin() * 55.0, ppose.pos[1] + 22.0, ppose.pos[2] - ppose.yaw.cos() * 55.0];
 			let k = 1.0 - (-8.0 * frame_dt).exp();
 			for i in 0..3 {
 				cam[i] += (want[i] - cam[i]) * k;
 			}
 			eye = cam;
-			target[0] = car.pos[0] + fwd[0] * 20.0;
-			target[1] = car.pos[1] + 10.0;
-			target[2] = car.pos[2] + fwd[2] * 20.0;
+			target[0] = ppose.pos[0] + fwd[0] * 20.0;
+			target[1] = ppose.pos[1] + 10.0;
+			target[2] = ppose.pos[2] + fwd[2] * 20.0;
 		} else {
 			for i in 0..3 {
-				eye[i] = car.pos[i] + up[i] * 14.0 + fwd[i] * 4.0;
+				eye[i] = ppose.pos[i] + up[i] * 14.0 + fwd[i] * 4.0;
 				target[i] = eye[i] + fwd[i] * 50.0;
 			}
 		}
@@ -3650,14 +3730,15 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					continue;
 				}
 				let Some(b) = &rc.model.body else { continue };
-				let (right, _up, fwd) = rc.car.axes();
+				let pose = rc.pose(alpha);
+				let (right, _up, fwd) = axes_for(&rc.car.up, pose.yaw);
 				let corner = [[b.min[0], b.min[2]], [b.min[0], b.max[2]], [b.max[0], b.max[2]], [b.max[0], b.min[2]]];
 				const UV: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
 				glBegin(GL_TRIANGLE_FAN);
 				for k in 0..4 {
-					let x = rc.car.pos[0] + right[0] * corner[k][0] + fwd[0] * corner[k][1];
-					let z = rc.car.pos[2] + right[2] * corner[k][0] + fwd[2] * corner[k][1];
-					let y = world.ground(x, z, rc.car.pos[1] + 20.0, rc.car.chunk).map_or(rc.car.pos[1], |g| g.y);
+					let x = pose.pos[0] + right[0] * corner[k][0] + fwd[0] * corner[k][1];
+					let z = pose.pos[2] + right[2] * corner[k][0] + fwd[2] * corner[k][1];
+					let y = world.ground(x, z, pose.pos[1] + 20.0, rc.car.chunk).map_or(pose.pos[1], |g| g.y);
 					glTexCoord2f(UV[k][0], UV[k][1]);
 					glVertex3f(x, y + 0.4, z);
 				}
@@ -3675,8 +3756,17 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					tint[k] = (rc.light + track.info.ambient[k] as f32).min(255.0) / 255.0;
 				}
 				tint[3] = 1.0;
-				draw_car(&r, &rc.car, &rc.model, rc.damage <= rc.damage_model.window as f32, rc.phase, Some(&tint));
-				draw_pieces(&r, rc);
+				let pose = rc.pose(alpha);
+				draw_car(
+					&r,
+					&rc.car,
+					&rc.model,
+					rc.damage <= rc.damage_model.window as f32,
+					rc.phase,
+					Some(&tint),
+					pose,
+				);
+				draw_pieces(&r, rc, pose);
 			}
 		}
 		loose.draw(&r, c, n, 25, &track);
@@ -3691,7 +3781,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				if let Some(g) = world.ground(p[0], p[2], p[1] + 30.0, world.nearest_chunk(p[0], p[2], c)) {
 					shown.pos[1] = g.y;
 				}
-				draw_car(&r, &shown, &v.model, true, 0, None);
+				draw_car(&r, &shown, &v.model, true, 0, None, CarPose::of(&shown));
 				continue;
 			}
 			let Some(mesh) = &v.mesh else { continue };
@@ -3751,7 +3841,8 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				if (d > 12 && d < n - 12) || rc.hidden {
 					continue;
 				}
-				let (rr, uu, ff) = rc.car.axes();
+				let pose = rc.pose(alpha);
+				let (rr, uu, ff) = axes_for(&rc.car.up, pose.yaw);
 				let dot = f[0] * ff[0] + f[1] * ff[1] + f[2] * ff[2];
 				let glow = |frame: usize, at: &[f32; 3], bright: f32| {
 					if bright <= 0.0 || frame >= rc.model.frames.len() {
@@ -3761,7 +3852,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					let mut side = -1;
 					while side <= 1 {
 						glPushMatrix();
-						gl_mult_world(&rr, &uu, &ff, &rc.car.pos);
+						gl_mult_world(&rr, &uu, &ff, &pose.pos);
 						glTranslatef(at[0] * side as f32, at[1], at[2]);
 						gl_rotate(bright * 1500.0 * 360.0 / 1024.0, 0.0, 0.0, 1.0);
 						glScalef(bright, bright, bright);
@@ -3781,7 +3872,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					let mut side = -1;
 					while side <= 1 && sc > 0.0 {
 						glPushMatrix();
-						gl_mult_world(&rr, &uu, &ff, &rc.car.pos);
+						gl_mult_world(&rr, &uu, &ff, &pose.pos);
 						glTranslatef(3.2 * side as f32, 15.0, -2.8);
 						gl_rotate(clock * 6000.0 * 360.0 / 1024.0 * side as f32, 0.0, 1.0, 0.0);
 						glScalef(sc, sc, sc);

@@ -355,6 +355,7 @@ pub fn play_mpeg(path: &str, cv: &RefCell<Canvas>) -> bool {
 		if film.has_ended() {
 			break;
 		}
+		let mut presented = false;
 		if fresh || !shown {
 			let mut guard = cv.borrow_mut();
 			let cv = &mut *guard;
@@ -377,8 +378,12 @@ pub fn play_mpeg(path: &str, cv: &RefCell<Canvas>) -> bool {
 			}
 			sys_present(&cv.px);
 			shown = true;
+			presented = true;
 		}
-		sys_sleep(5);
+		// sys_present already yields to the browser's next animation frame there.
+		if !presented || !cfg!(target_os = "emscripten") {
+			sys_sleep(5);
+		}
 	}
 	if voice != 0 {
 		mx.stop(voice);

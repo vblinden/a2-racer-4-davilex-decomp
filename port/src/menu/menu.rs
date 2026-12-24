@@ -987,6 +987,9 @@ impl Menu {
 	}
 
 	fn show_track(&mut self) {
+		// TfrmQuickRace.timCycler: the first picture change is two seconds after the
+		// screen is shown (not immediately because the timer started at tick zero).
+		self.next_cycle = sys_ticks().wrapping_add(2000);
 		if self.info.quick_tracks.is_empty() {
 			return;
 		}
@@ -1140,6 +1143,8 @@ impl Menu {
 	/// The next track (TfrmTrack): its name, preview pictures and story, with Miss
 	/// Honeybunny telling about it (CTI07_<track>).
 	fn show_tour_track(&mut self) {
+		// TfrmTrack.timCycler: every two seconds, starting two seconds after it shows.
+		self.next_cycle = sys_ticks().wrapping_add(2000);
 		let t = self.tour_tr();
 		let tr = self.info.track(t).clone();
 		self.set_graphic(F::Track, "imgTrackName", &numbered("trname", t, ".tga"));
@@ -2612,7 +2617,9 @@ impl Menu {
 			if self.balloon.open || self.topic.open {
 				self.help_input(&inp);
 				self.draw_screen(f, true, false);
-				sys_sleep(10);
+				if !cfg!(target_os = "emscripten") {
+					sys_sleep(10);
+				}
 				continue;
 			}
 			if let Some(d) = self.dialogs.last().map(|s| s.form) {
@@ -2633,7 +2640,9 @@ impl Menu {
 					self.click(d, "btnOk1");
 				}
 				self.draw_screen(f, false, false);
-				sys_sleep(10);
+				if !cfg!(target_os = "emscripten") {
+					sys_sleep(10);
+				}
 				continue;
 			}
 			if inp.key == KEY_ESCAPE {
@@ -2813,7 +2822,9 @@ impl Menu {
 				continue;
 			}
 			self.draw_screen(f, false, true);
-			sys_sleep(10);
+			if !cfg!(target_os = "emscripten") {
+				sys_sleep(10);
+			}
 		}
 		self.store_player();
 		0
