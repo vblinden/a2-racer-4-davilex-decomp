@@ -480,19 +480,39 @@ impl Car {
 		let hx = max(self.spec.wheel_front[0], 4.0);
 		let pts: [[f32; 2]; 4] = [[-hx, fw], [hx, fw], [-hx, rw], [hx, rw]];
 		let mut h = [0f32; 4];
+		let mut hit = [false; 4];
 		let mut found = 0;
+		let mut sum_y = 0.0f32;
 		let mut grass = 0;
 		// A wheel steps up at most half a metre; more is a wall.
 		let top = self.pos[1] + 5.0;
 		for i in 0..4 {
 			let x = self.pos[0] + rx * pts[i][0] + fx * pts[i][1];
 			let z = self.pos[2] + rz * pts[i][0] + fz * pts[i][1];
-			if let Some(hit) = world.ground(x, z, top, self.chunk) {
-				h[i] = hit.y;
+			if let Some(g) = world.ground(x, z, top, self.chunk) {
+				h[i] = g.y;
+				hit[i] = true;
 				found += 1;
-				grass += (hit.list != 0) as i32;
-			} else {
-				h[i] = self.pos[1] - 20.0;
+				sum_y += g.y;
+				grass += (g.list != 0) as i32;
+			}
+		}
+		if found == 0 {
+			// A narrow patch or the crest of a ramp under the middle only: keep riding the
+			// ground there instead of dropping the car through the floor.
+			if let Some(g) = world.ground(self.pos[0], self.pos[2], top, self.chunk) {
+				h = [g.y; 4];
+				found = 1;
+				sum_y = g.y;
+				grass = (g.list != 0) as i32;
+			} else if !self.airborne
+				&& let Some(g) = world.ground(self.pos[0], self.pos[2], self.pos[1] + 60.0, self.chunk)
+			{
+				// Already just under a surface after a sharp step: put the wheels back on it.
+				h = [g.y; 4];
+				found = 1;
+				sum_y = g.y;
+				grass = (g.list != 0) as i32;
 			}
 		}
 		if found == 0 {
@@ -503,7 +523,14 @@ impl Car {
 			return;
 		}
 		self.on_grass = grass * 2 > found;
-		let ground_y = (h[0] + h[1] + h[2] + h[3]) / 4.0;
+		let ground_y = sum_y / found as f32;
+		// Missing wheel points ride at the average ground height rather than dragging the
+		// whole car down by 20 units (which used to sink it through the road at an edge).
+		for i in 0..4 {
+			if !hit[i] {
+				h[i] = ground_y;
+			}
+		}
 		if self.pos[1] > ground_y + 1.5 {
 			self.airborne = true;
 			self.vel[1] -= GRAVITY * dt;
@@ -542,5 +569,56 @@ impl Car {
 			self.gear -= 1;
 		}
 		self.rpm = clamp(rpm_in(self.gear), 900.0, 7000.0);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::engine::collision::CollisionWorld;
+	use crate::engine::mesh::{Mesh, MeshVertex};
+	use crate::engine::road::Road;
+
+	fn plane(x0: f32, x1: f32, z0: f32, z1: f32, y: f32) -> CollisionWorld {
+		let mut road = Road::default();
+		road.chunks.push(Default::default());
+		let mut world = CollisionWorld::default();
+		world.build(&road);
+		let v = |x: f32, z: f32| MeshVertex { x, y, z, ..Default::default() };
+		let m = Mesh {
+			vertices: vec![v(x0, z0), v(x1, z0), v(x1, z1), v(x0, z1)],
+			indices: vec![0, 1, 2, 0, 2, 3],
+			..Default::default()
+		};
+		world.add_mesh(&m, &[0.0, 0.0, 0.0], &[0.0, 0.0, 0.0], 0);
+		world
+	}
+
+	/// Only the left wheels are over the ground and the centre is beyond the edge: the
+	/// missing wheels must not drag the average height (and the car) under the road.
+	#[test]
+	fn wheels_off_an_edge_do_not_sink_the_car() {
+		let world = plane(-500.0, 0.0, -500.0, 500.0, 0.0);
+		let mut car = Car { pos: [1.0, 0.0, 0.0], ..Default::default() };
+		let inp = CarInput::default();
+		for _ in 0..60 {
+			car.step(&world, &inp, 0.01);
+		}
+		assert!(car.pos[1].abs() < 1.0, "car sank to y {}", car.pos[1]);
+		assert!(!car.airborne);
+	}
+
+	/// A narrow patch under the middle of the car, no wheel point on it: the centre keeps
+	/// the car on the road instead of letting it fall through.
+	#[test]
+	fn the_centre_keeps_a_car_up_on_a_narrow_patch() {
+		let world = plane(-5.0, 5.0, -5.0, 5.0, 0.0);
+		let mut car = Car { pos: [0.0, 0.0, 0.0], ..Default::default() };
+		let inp = CarInput::default();
+		for _ in 0..60 {
+			car.step(&world, &inp, 0.01);
+		}
+		assert!(car.pos[1].abs() < 1.0, "car fell through to y {}", car.pos[1]);
+		assert!(!car.airborne);
 	}
 }
