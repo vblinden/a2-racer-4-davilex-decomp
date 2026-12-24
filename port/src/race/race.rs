@@ -2518,7 +2518,8 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		}
 		if turbo_on && turbo_voice == 0 {
 			turbo_voice = sound.r#loop("TURBO");
-		} else if !want_turbo && turbo_voice != 0 {
+		} else if !turbo_on && turbo_voice != 0 {
+			// Also when the tank empties while the key is still held.
 			sound.stop_voice(turbo_voice);
 			turbo_voice = 0;
 		}
