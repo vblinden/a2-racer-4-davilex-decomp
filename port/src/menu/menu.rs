@@ -390,8 +390,13 @@ impl MenuSound {
 
 	/// A sound over whatever is being said (TData's PlaySound, e.g. PEEP).
 	fn effect(&mut self, file: &str) {
+		let v = self.effects;
+		self.effect_at(file, v);
+	}
+
+	fn effect_at(&mut self, file: &str, volume: f32) {
 		if let Some(bytes) = self.rcs.as_ref().and_then(|r| r.read(file)) {
-			Mixer::get().play(decode_wav(&bytes), self.effects, false, 1.0, 0.0);
+			Mixer::get().play(decode_wav(&bytes), volume, false, 1.0, 0.0);
 		}
 	}
 
@@ -524,7 +529,9 @@ enum Act {
 	Click(F, String),
 	ShowVideo,
 	OpenOptions,
+	SliderMusic,
 	SliderSound,
+	SliderVoice,
 	OptionsOk,
 	OptionsCancel,
 	Nothing,
@@ -2054,10 +2061,33 @@ impl Menu {
 			Act::Click(f, name) => self.click(f, &name),
 			Act::ShowVideo => self.show_video(),
 			Act::OpenOptions => self.open_options(),
-			// The sliders let one hear the volume (wavIrritatingAsHell).
+			// The sliders let one hear the volume (wavIrritatingAsHell): music changes the
+			// playing menu music, sound its own effects peep, voices a voice-volume peep.
+			Act::SliderMusic => {
+				let v = *self.slider("sldrMusic") as f32 / 100.0;
+				if self.music_on {
+					if v <= 0.0 {
+						if self.music_voice != 0 {
+							Mixer::get().stop(self.music_voice);
+							self.music_voice = 0;
+						}
+					} else if let Some(m) = self.menu_music.clone() {
+						if self.music_voice != 0 && Mixer::get().playing(self.music_voice) {
+							Mixer::get().set(self.music_voice, v, 1.0, 0.0);
+						} else {
+							self.music_voice = Mixer::get().play(Some(m), v, true, 1.0, 0.0);
+						}
+					}
+				}
+			}
 			Act::SliderSound => {
 				self.voice.effects = *self.slider("sldrSound") as f32 / 100.0;
 				self.voice.effect("peep.wav");
+			}
+			Act::SliderVoice => {
+				self.voice.voices = *self.slider("sldrVoice") as f32 / 100.0;
+				let v = self.voice.voices;
+				self.voice.effect_at("peep.wav", v);
 			}
 			Act::OptionsOk => {
 				self.edit.flags[SaveGame::SHOW_START_INFO] = checked(&mut self.options, "chkStartInfoOn") as u8;
@@ -2436,8 +2466,9 @@ impl Menu {
 			self.handle(F::Options, h, Act::ShowVideo);
 		}
 		self.handle(F::Main, "btnOptionsClick", Act::OpenOptions);
+		self.handle(F::Options, "sldrMusicChange", Act::SliderMusic);
 		self.handle(F::Options, "sldrSoundChange", Act::SliderSound);
-		self.handle(F::Options, "sldrVoiceChange", Act::SliderSound);
+		self.handle(F::Options, "sldrVoiceChange", Act::SliderVoice);
 		self.handle(F::Options, "btnOkClick", Act::OptionsOk);
 		for b in ["btnCancelClick", "btnClose"] {
 			self.handle(F::Options, b, Act::OptionsCancel);
