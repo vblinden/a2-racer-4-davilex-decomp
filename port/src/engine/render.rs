@@ -64,10 +64,24 @@ impl<'a> Renderer<'a> {
 
 	/// tint: a colour for the whole model in place of its vertex colours.
 	pub fn draw_mesh(&self, m: &Mesh, tex: u32, tint: Option<&[f32; 4]>) {
+		self.draw_mesh_inner(m, tex, tint, true);
+	}
+
+	/// Like draw_mesh, but without the colour-key alpha test: for the HUD's blended
+	/// elements, whose vertex alpha is often exactly 0.5 (portraits, glass) and would
+	/// fail a `GREATER 0.5` test.
+	pub fn draw_mesh_blended(&self, m: &Mesh, tex: u32, tint: Option<&[f32; 4]>) {
+		self.draw_mesh_inner(m, tex, tint, false);
+	}
+
+	fn draw_mesh_inner(&self, m: &Mesh, tex: u32, tint: Option<&[f32; 4]>, alpha_test: bool) {
 		if m.indices.is_empty() {
 			return;
 		}
 		self.bind(tex);
+		if !alpha_test {
+			glDisable(GL_ALPHA_TEST);
+		}
 		glEnableClientState(GL_VERTEX_ARRAY);
 		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 		let v = m.vertices.as_ptr() as *const u8;
@@ -95,6 +109,9 @@ impl<'a> Renderer<'a> {
 		glColor4f(1.0, 1.0, 1.0, 1.0);
 		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 		glDisableClientState(GL_VERTEX_ARRAY);
+		if !alpha_test {
+			self.bind(tex);
+		}
 	}
 
 	/// Draws already-expanded triangles from client arrays. The texture must already be

@@ -266,7 +266,7 @@ impl Overlay {
 		} else {
 			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 		}
-		r.draw_mesh(mesh, tex, if e.tinted { Some(&e.rgba) } else { None });
+		r.draw_mesh_blended(mesh, tex, if e.tinted { Some(&e.rgba) } else { None });
 		glDisable(GL_BLEND);
 		glPopMatrix();
 	}
