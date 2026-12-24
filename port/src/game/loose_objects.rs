@@ -41,6 +41,9 @@ pub struct LooseObject {
 	pub friction: f32,
 	pub elasticity: f32,
 	pub hinged: bool,
+	/// InitPhysics' unmovable flag: it has a physics body cars bounce off, but it
+	/// itself never moves (the parked truck and the big boxes).
+	pub unmovable: bool,
 	pub sound: Option<&'static str>,
 	/// A scripted one's sample: when knocked, or all the while.
 	pub sound3d: String,
@@ -77,6 +80,7 @@ impl Default for LooseObject {
 			friction: 1.0,
 			elasticity: 0.2,
 			hinged: false,
+			unmovable: false,
 			sound: None,
 			sound3d: String::new(),
 			sound3d_loops: false,
@@ -109,6 +113,8 @@ struct ScriptPhysics {
 	mass: f32,
 	friction: f32,
 	elasticity: f32,
+	/// InitPhysics' fourth argument: an unmovable core (cars bounce off it).
+	unmovable: bool,
 	sound: String,
 	sound_loops: bool,
 }
@@ -126,17 +132,19 @@ fn min(a: f32, b: f32) -> f32 {
 }
 
 /// bonus.dso is compiled DaviScript. Each scripted object's OnInit_<animation> pushes its
-/// InitPhysics arguments as double literals (the bytes 03 01 01 00 01 and the double) and
-/// calls CScriptedObject's method 3 (3c 03 00); a string literal (03 01 03 00 03, a u16
-/// length and the text) names the sound.ini sample of its InitSound3D: heard when it is
-/// knocked, or all the while when its OnFramecall does anything (the barrel organ's).
-/// Only that much is read here.
+/// InitPhysics arguments as double literals (the bytes 03 01 01 00 01 and the double) plus
+/// an int literal (03 01 02 00 02 and the i32: the unmovable flag), then calls
+/// CScriptedObject's method 3 (3c 03 00) — or, for the two containers, method 1 with the
+/// same argument shape. A string literal (03 01 03 00 03, a u16 length and the text) names
+/// the sound.ini sample of its InitSound3D: heard when it is knocked, or all the while when
+/// its OnFramecall does anything (the barrel organ's). Only that much is read here.
 fn read_scripted(dir: &str) -> BTreeMap<String, ScriptPhysics> {
 	let mut out = BTreeMap::new();
 	let Some(d) = read_file_ci(dir, "Bonus.dso") else {
 		return out;
 	};
 	const LIT: [u8; 5] = [0x03, 0x01, 0x01, 0x00, 0x01];
+	const ILIT: [u8; 5] = [0x03, 0x01, 0x02, 0x00, 0x02];
 	const STR: [u8; 5] = [0x03, 0x01, 0x03, 0x00, 0x03];
 	const INIT: &[u8] = b"OnInit_";
 	let starts_on = |p: usize| d[p] == b'O' && d[p + 1] == b'n' && d[p + 2].is_ascii_uppercase();
@@ -156,15 +164,22 @@ fn read_scripted(dir: &str) -> BTreeMap<String, ScriptPhysics> {
 		while end + 2 < d.len() && !starts_on(end) {
 			end += 1;
 		}
-		let mut vals: Vec<f32> = Vec::new();
+		// The literals pushed since the last method call, and the physics call itself
+		// (method 3, or method 1 for the containers): (mass, friction, elasticity,
+		// unmovable) are its first three doubles and the int before it.
+		let mut pending: Vec<f32> = Vec::new();
+		let mut pending_int: Option<i32> = None;
+		let mut physics: Option<(f32, f32, f32, bool)> = None;
 		let mut sound = String::new();
-		let mut calls_init = false;
 		let mut k = e;
 		while k + 13 <= end {
 			if d[k..k + 5] == LIT {
 				let mut b = [0u8; 8];
 				b.copy_from_slice(&d[k + 5..k + 13]);
-				vals.push(f64::from_le_bytes(b) as f32);
+				pending.push(f64::from_le_bytes(b) as f32);
+			}
+			if d[k..k + 5] == ILIT && k + 9 <= end {
+				pending_int = Some(i32::from_le_bytes([d[k + 5], d[k + 6], d[k + 7], d[k + 8]]));
 			}
 			if d[k..k + 5] == STR {
 				let len = d[k + 5] as usize | (d[k + 6] as usize) << 8;
@@ -172,8 +187,12 @@ fn read_scripted(dir: &str) -> BTreeMap<String, ScriptPhysics> {
 					sound = latin1(&d[k + 7..k + 7 + len]);
 				}
 			}
-			if d[k] == 0x3c && d[k + 1] == 0x03 && d[k + 2] == 0x00 {
-				calls_init = true;
+			if d[k] == 0x3c && k + 2 < end && d[k + 2] == 0x00 {
+				if physics.is_none() && (d[k + 1] == 3 || d[k + 1] == 1) && pending.len() >= 3 {
+					physics = Some((pending[0], pending[1], pending[2], pending_int.unwrap_or(0) != 0));
+				}
+				pending.clear();
+				pending_int = None;
 			}
 			k += 1;
 		}
@@ -194,11 +213,8 @@ fn read_scripted(dir: &str) -> BTreeMap<String, ScriptPhysics> {
 			}
 			k += 1;
 		}
-		if calls_init && vals.len() >= 3 {
-			out.insert(
-				name,
-				ScriptPhysics { mass: vals[0], friction: vals[1], elasticity: vals[2], sound, sound_loops: loops },
-			);
+		if let Some((mass, friction, elasticity, unmovable)) = physics {
+			out.insert(name, ScriptPhysics { mass, friction, elasticity, unmovable, sound, sound_loops: loops });
 		}
 		i = e + 1;
 	}
@@ -226,6 +242,31 @@ fn rotate(v: &mut [f32; 3], deg: f32, x: f32, y: f32, z: f32) {
 		r[i] = m[i] * v[0] + m[3 + i] * v[1] + m[6 + i] * v[2];
 	}
 	*v = r;
+}
+
+/// The lowest and highest points of the object's bounds under its whole drawn
+/// rotation (its own rotation, its spin yaw and its tilt), so ground contact can
+/// be judged by the corner that actually touches: snapping by the origin alone
+/// buries a tilted object's downhill end and floats the uphill end.
+fn rotated_y_bounds(l: &LooseObject, rot: [f32; 3]) -> (f32, f32) {
+	let mut lo = f32::MAX;
+	let mut hi = f32::MIN;
+	for x in [l.min[0], l.max[0]] {
+		for y in [l.min[1], l.max[1]] {
+			for z in [l.min[2], l.max[2]] {
+				let mut p = [x, y, z];
+				rotate(&mut p, rot[2], 0.0, 0.0, 1.0);
+				rotate(&mut p, rot[0], 1.0, 0.0, 0.0);
+				rotate(&mut p, rot[1] + l.yaw, 0.0, 1.0, 0.0);
+				if l.tilt > 0.0 {
+					rotate(&mut p, l.tilt, l.tilt_axis[0], 0.0, l.tilt_axis[1]);
+				}
+				lo = min(lo, p[1]);
+				hi = max(hi, p[1]);
+			}
+		}
+	}
+	(lo, hi)
 }
 
 /// Two different elements of a slice, both mutable.
@@ -297,6 +338,7 @@ impl LooseObjects {
 					l.mass = max(sp.mass, 1.0);
 					l.friction = sp.friction;
 					l.elasticity = sp.elasticity;
+					l.unmovable = sp.unmovable;
 					l.sound3d = sp.sound.clone();
 					l.sound3d_loops = sp.sound_loops;
 				}
@@ -386,8 +428,9 @@ impl LooseObjects {
 				let d = d2.sqrt();
 				let nx = dx / d;
 				let nz = dz / d;
-				// The light ones are pushed away; the car is pushed off the heavy ones.
-				let share = if l.hinged { 0.0 } else { car.spec.mass / (car.spec.mass + l.mass) };
+				// The light ones are pushed away; the car is pushed off the heavy ones
+				// (and off the hinged and unmovable ones entirely).
+				let share = if l.hinged || l.unmovable { 0.0 } else { car.spec.mass / (car.spec.mass + l.mass) };
 				l.pos[0] += nx * (r - d) * share;
 				l.pos[2] += nz * (r - d) * share;
 				car.pos[0] -= nx * (r - d) * (1.0 - share);
@@ -396,8 +439,15 @@ impl LooseObjects {
 				if rel >= 0.0 {
 					break;
 				}
-				// A lamp post gives way as it bends over: a lighter body against the car.
-				let m = if l.hinged { 300.0 } else { l.mass };
+				// A lamp post gives way as it bends over: a lighter body against the car;
+				// an unmovable one an infinitely heavy body.
+				let m = if l.hinged {
+					300.0
+				} else if l.unmovable {
+					f32::INFINITY
+				} else {
+					l.mass
+				};
 				let j = -(1.0 + l.elasticity) * rel / (1.0 / car.spec.mass + 1.0 / m);
 				car.vel[0] -= j / car.spec.mass * nx;
 				car.vel[2] -= j / car.spec.mass * nz;
@@ -416,7 +466,9 @@ impl LooseObjects {
 					l.tilt_axis[1] = -nx;
 					l.tilt_rate = max(l.tilt_rate, min(dv * 30.0, 400.0) + (if l.hinged { 40.0 } else { 0.0 }));
 				}
-				l.moving = true;
+				if !l.unmovable {
+					l.moving = true;
+				}
 				if -rel > hardest {
 					hardest = -rel;
 					which = Some(li);
@@ -457,16 +509,34 @@ impl LooseObjects {
 					l.pos[k] += l.vel[k] * 10.0 * dt;
 				}
 				l.chunk = world.nearest_chunk(l.pos[0], l.pos[2], l.chunk);
+				// Contact is the lowest rotated corner reaching the ground, and the
+				// velocity into the ground (along its normal) is taken out or bounced.
+				let (lo_y, hi_y) = rotated_y_bounds(l, track.objects[l.obj].rot);
 				let mut on_ground = false;
-				if let Some(gh) = world.ground(l.pos[0], l.pos[2], l.pos[1] + 20.0, l.chunk)
-					&& l.pos[1] <= gh.y
+				if let Some(gh) = world.ground(l.pos[0], l.pos[2], l.pos[1] - lo_y + 20.0, l.chunk)
+					&& l.pos[1] + lo_y <= gh.y
 				{
-					l.pos[1] = gh.y;
-					l.vel[1] = if l.vel[1] < -2.0 { -l.vel[1] * l.elasticity } else { 0.0 };
+					l.pos[1] = gh.y - lo_y;
+					let n = gh.normal;
+					let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+					let vn = (l.vel[0] * n[0] + l.vel[1] * n[1] + l.vel[2] * n[2]) / nl;
+					if vn < 0.0 {
+						let k = if vn < -2.0 { 1.0 + l.elasticity } else { 1.0 };
+						l.vel[0] -= k * vn * n[0] / nl;
+						l.vel[1] -= k * vn * n[1] / nl;
+						l.vel[2] -= k * vn * n[2] / nl;
+					}
 					on_ground = true;
 				}
 				let (mut px, mut pz) = (l.pos[0], l.pos[2]);
-				let pushed = world.push_out(&mut px, &mut pz, l.radius, l.pos[1] + 1.0, l.pos[1] + l.height, l.chunk);
+				let pushed = world.push_out(
+					&mut px,
+					&mut pz,
+					l.radius,
+					l.pos[1] + lo_y + 1.0,
+					l.pos[1] + hi_y.max(lo_y + 1.0),
+					l.chunk,
+				);
 				l.pos[0] = px;
 				l.pos[2] = pz;
 				if let Some(n) = pushed {
@@ -489,12 +559,13 @@ impl LooseObjects {
 				}
 				l.yaw += l.spin * dt;
 				if on_ground
-					&& l.vel[1] == 0.0
+					&& l.vel[1].abs() < 0.05
 					&& l.vel[0].abs() + l.vel[2].abs() < 0.05
 					&& l.spin.abs() < 5.0
 					&& l.tilt_rate == 0.0
 				{
 					l.moving = false;
+					l.vel = [0.0; 3];
 					l.spin = 0.0;
 					l.burst = false;
 				}
@@ -541,7 +612,7 @@ impl LooseObjects {
 				let d = d2.sqrt();
 				let nx = dx / d;
 				let nz = dz / d;
-				let share = if b.hinged { 0.0 } else { a.mass / (a.mass + b.mass) };
+				let share = if b.hinged || b.unmovable { 0.0 } else { a.mass / (a.mass + b.mass) };
 				b.pos[0] += nx * (r - d) * share;
 				b.pos[2] += nz * (r - d) * share;
 				a.pos[0] -= nx * (r - d) * (1.0 - share);
@@ -550,7 +621,13 @@ impl LooseObjects {
 				if rel >= 0.0 {
 					continue;
 				}
-				let mb = if b.hinged { 300.0 } else { b.mass };
+				let mb = if b.hinged {
+					300.0
+				} else if b.unmovable {
+					f32::INFINITY
+				} else {
+					b.mass
+				};
 				let e = min(a.elasticity, b.elasticity);
 				let j = -(1.0 + e) * rel / (1.0 / a.mass + 1.0 / mb);
 				a.vel[0] -= j / a.mass * nx;
@@ -567,7 +644,9 @@ impl LooseObjects {
 					b.tilt_axis[1] = -nx;
 					b.tilt_rate = max(b.tilt_rate, min(dv * 30.0, 400.0) + (if b.hinged { 40.0 } else { 0.0 }));
 				}
-				b.moving = true;
+				if !b.unmovable {
+					b.moving = true;
+				}
 			}
 		}
 	}
@@ -819,14 +898,15 @@ mod tests {
 	}
 
 	/// The traces' FNV-1a hashes (updated for the stronger engine tune: 7.5 m/s^2 plain,
-	/// 12.5 turbo). A2_XCHECK_DIR: where to write the traces, to compare them line by line.
+	/// 12.5 turbo; and for ground contact along the ground normal instead of the y axis).
+	/// A2_XCHECK_DIR: where to write the traces, to compare them line by line.
 	#[test]
 	fn drives_and_knocks_on_stage_0() {
 		if !std::path::Path::new(&crate::res::archive::test_data()).is_dir() {
 			return;
 		}
 		for (loose_mode, file, hash) in
-			[(false, "car_rust.txt", 0xb9c514ba9ca5b89fu64), (true, "loose_rust.txt", 0xab093d1fba05a211)]
+			[(false, "car_rust.txt", 0xb9c514ba9ca5b89fu64), (true, "loose_rust.txt", 0x23925cc9712cfcd9)]
 		{
 			let t = trace(loose_mode);
 			if let Ok(dir) = std::env::var("A2_XCHECK_DIR") {
