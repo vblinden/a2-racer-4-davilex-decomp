@@ -119,13 +119,25 @@ pub fn race_view(data_dir: &str, rcs: &Rc<NamedArchive>, stage: i32, league: i32
 			if frames.is_empty() {
 				continue;
 			}
-			let Some(m) = meshes.get(&frames[0].mesh) else { continue };
+			// Like the race: an object's animation is its parts drawn together, except
+			// the time-stepped ones (12, lights 4) and the car-shaped ones (9, 28).
+			let single = o.r#type == 4 || o.r#type == 9 || o.r#type == 12 || o.r#type == 28;
 			glPushMatrix();
 			glTranslatef(o.pos[0], o.pos[1], o.pos[2]);
 			gl_rotate(o.rot[1], 0.0, 1.0, 0.0);
 			gl_rotate(o.rot[0], 1.0, 0.0, 0.0);
 			gl_rotate(o.rot[2], 0.0, 0.0, 1.0);
-			r.draw_mesh(&m, textures.get(&frames[0].texture), None);
+			if single {
+				if let Some(m) = meshes.get(&frames[0].mesh) {
+					r.draw_mesh(&m, textures.get(&frames[0].texture), None);
+				}
+			} else {
+				for fr in frames {
+					if let Some(m) = meshes.get(&fr.mesh) {
+						r.draw_mesh(&m, textures.get(&fr.texture), None);
+					}
+				}
+			}
 			glPopMatrix();
 		}
 		sys_gl_end_frame();

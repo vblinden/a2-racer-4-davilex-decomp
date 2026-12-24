@@ -30,8 +30,13 @@ use crate::res::archive::{latin1, read_file_ci};
 pub struct LooseObject {
 	/// Its index in the track's objects.
 	pub obj: usize,
-	pub mesh: Option<Rc<Mesh>>,
-	pub tex: u32,
+	/// The animation's parts (mesh, texture): scripted objects are built from several
+	/// models at once (a bin is a flat back panel plus its body; rubbish bags are two
+	/// bags), so all of them are drawn, under the same transform.
+	pub parts: Vec<(Rc<Mesh>, u32)>,
+	/// The union of the parts' bounds, in the model's own coordinates.
+	pub min: [f32; 3],
+	pub max: [f32; 3],
 	pub mass: f32,
 	pub friction: f32,
 	pub elasticity: f32,
@@ -65,8 +70,9 @@ impl Default for LooseObject {
 	fn default() -> Self {
 		LooseObject {
 			obj: 0,
-			mesh: None,
-			tex: 0,
+			parts: Vec::new(),
+			min: [0.0; 3],
+			max: [0.0; 3],
 			mass: 100.0,
 			friction: 1.0,
 			elasticity: 0.2,
@@ -302,20 +308,31 @@ impl LooseObjects {
 			if f.is_empty() {
 				continue;
 			}
-			let Some(mesh) = meshes.get(&f[0].mesh) else {
-				continue;
-			};
-			l.tex = textures.get(&f[0].texture);
-			// The footprint, turned as placed, and the height.
+			// Every part of the animation is drawn (see LooseObject::parts); the
+			// footprint, height and bounds cover all of them together.
 			let mut r2 = 0.0f32;
-			for v in &mesh.vertices {
-				let mut p = [v.x, v.y, v.z];
-				rotate(&mut p, o.rot[2], 0.0, 0.0, 1.0);
-				rotate(&mut p, o.rot[0], 1.0, 0.0, 0.0);
-				r2 = max(r2, p[0] * p[0] + p[2] * p[2]);
-				l.height = max(l.height, p[1]);
+			l.min = [f32::MAX; 3];
+			l.max = [f32::MIN; 3];
+			for fr in f {
+				let Some(mesh) = meshes.get(&fr.mesh) else {
+					continue;
+				};
+				for k in 0..3 {
+					l.min[k] = min(l.min[k], mesh.min[k]);
+					l.max[k] = max(l.max[k], mesh.max[k]);
+				}
+				for v in &mesh.vertices {
+					let mut p = [v.x, v.y, v.z];
+					rotate(&mut p, o.rot[2], 0.0, 0.0, 1.0);
+					rotate(&mut p, o.rot[0], 1.0, 0.0, 0.0);
+					r2 = max(r2, p[0] * p[0] + p[2] * p[2]);
+					l.height = max(l.height, p[1]);
+				}
+				l.parts.push((mesh, textures.get(&fr.texture)));
 			}
-			l.mesh = Some(mesh);
+			if l.parts.is_empty() {
+				continue;
+			}
 			// A circle round a long thing (a fence) reaches past it: take a little less.
 			l.radius = max(2.0, r2.sqrt() * 0.8);
 			l.pos = o.pos;
@@ -588,9 +605,9 @@ impl LooseObjects {
 			if d > range && d < n - range {
 				continue;
 			}
-			let Some(mesh) = &l.mesh else {
+			if l.parts.is_empty() {
 				continue;
-			};
+			}
 			let o = &track.objects[l.obj];
 			glPushMatrix();
 			glTranslatef(l.pos[0], l.pos[1], l.pos[2]);
@@ -600,7 +617,9 @@ impl LooseObjects {
 			gl_rotate(o.rot[1] + l.yaw, 0.0, 1.0, 0.0);
 			gl_rotate(o.rot[0], 1.0, 0.0, 0.0);
 			gl_rotate(o.rot[2], 0.0, 0.0, 1.0);
-			r.draw_mesh(mesh, l.tex, None);
+			for (mesh, tex) in &l.parts {
+				r.draw_mesh(mesh, *tex, None);
+			}
 			glPopMatrix();
 		}
 	}

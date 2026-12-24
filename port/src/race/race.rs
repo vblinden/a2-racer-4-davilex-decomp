@@ -1455,17 +1455,21 @@ fn random(rnd: &mut u32) -> u32 {
 /// What the computer drivers steer round: the solid objects (not the buildings beside
 /// the road), and the heavy loose ones still standing.
 fn obstacle_of(m: &Mesh, pos: &[f32; 3], yaw_deg: f32) -> AiObstacle {
+	obstacle_of_bounds(&m.min, &m.max, pos, yaw_deg)
+}
+
+fn obstacle_of_bounds(min: &[f32; 3], max: &[f32; 3], pos: &[f32; 3], yaw_deg: f32) -> AiObstacle {
 	let yaw = yaw_deg * PI / 180.0;
 	let cy = yaw.cos();
 	let sy = yaw.sin();
-	let cx = (m.min[0] + m.max[0]) / 2.0;
-	let cz = (m.min[2] + m.max[2]) / 2.0;
+	let cx = (min[0] + max[0]) / 2.0;
+	let cz = (min[2] + max[2]) / 2.0;
 	AiObstacle {
 		x: pos[0] + cx * cy + cz * sy,
 		z: pos[2] - cx * sy + cz * cy,
 		yaw,
-		hx: (m.max[0] - m.min[0]) / 2.0,
-		hz: (m.max[2] - m.min[2]) / 2.0,
+		hx: (max[0] - min[0]) / 2.0,
+		hz: (max[2] - min[2]) / 2.0,
 	}
 }
 
@@ -2528,11 +2532,8 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		player_in.turbo = turbo_on;
 		let mut obstacles_v = solid_obstacles.clone();
 		for l in &loose.list {
-			if l.mass >= 250.0
-				&& l.tilt < 60.0
-				&& let Some(m) = &l.mesh
-			{
-				obstacles_v.push(obstacle_of(m, &l.pos, track.objects[l.obj].rot[1] + l.yaw));
+			if l.mass >= 250.0 && l.tilt < 60.0 && !l.parts.is_empty() {
+				obstacles_v.push(obstacle_of_bounds(&l.min, &l.max, &l.pos, track.objects[l.obj].rot[1] + l.yaw));
 			}
 		}
 		let obstacles = Rc::new(obstacles_v);
@@ -3713,14 +3714,30 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			if frames.is_empty() {
 				continue;
 			}
-			let mut fi = 0usize;
-			if let Some(a) = animated.get(&oi) {
-				fi = a.frames[a.step].0.clamp(0, frames.len() as i32 - 1) as usize;
+			// Animated objects (type 12) and traffic lights (type 4) step through their
+			// animation's frames in time, and a car-shaped object (9/28, only reached
+			// with the police off) shows its body; every other object's animation is
+			// its parts drawn together (a scripted bin's back panel plus its body).
+			let single: Option<usize> = if let Some(a) = animated.get(&oi) {
+				Some(a.frames[a.step].0.clamp(0, frames.len() as i32 - 1) as usize)
 			} else if o.r#type == 4 {
-				fi = LIGHT_CYCLE[light_step].0.min(frames.len() as i32 - 1) as usize;
+				Some(LIGHT_CYCLE[light_step].0.min(frames.len() as i32 - 1) as usize)
+			} else if o.r#type == 12 || o.r#type == 9 || o.r#type == 28 {
+				Some(0)
+			} else {
+				None
+			};
+			if let Some(fi) = single {
+				if let Some(m) = meshes.get(&frames[fi].mesh) {
+					r.object_mesh(textures.get(&frames[fi].texture), &m, o.pos, o.rot);
+				}
+			} else {
+				for fr in frames {
+					if let Some(m) = meshes.get(&fr.mesh) {
+						r.object_mesh(textures.get(&fr.texture), &m, o.pos, o.rot);
+					}
+				}
 			}
-			let Some(m) = meshes.get(&frames[fi].mesh) else { continue };
-			r.object_mesh(textures.get(&frames[fi].texture), &m, o.pos, o.rot);
 		}
 		r.flush_objects();
 		// The cars' shadows (gfx_shdw.cpp): s_shadow's square stretched over the body's
