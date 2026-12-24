@@ -375,6 +375,19 @@ $('forget').onclick = async () => {
   refresh();
 };
 
+// Cap the drawing-buffer size: SDL sizes the canvas to its CSS size (times the device
+// pixel ratio), so a large/Retina/fullscreen window would render millions of pixels for
+// a 640x480/800x600 game (in software WebGL that alone can halve the frame rate). The
+// page CSS upscales the 800x600 buffer, as a CRT would have.
+function capCanvas() {
+  const c = $('canvas');
+  const w = Math.min(Math.max(c.clientWidth || 800, 320), 800);
+  const h = Math.round(w * 3 / 4);
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+}
+window.addEventListener('resize', () => setTimeout(capCanvas, 0));
+document.addEventListener('fullscreenchange', () => setTimeout(capCanvas, 0));
+
 $('fullscreen').onclick = () => {
   Module.requestFullscreen?.(false, false);
   $('canvas').focus();
@@ -406,6 +419,7 @@ $('play').onclick = async () => {
   $('fullscreen').disabled = false;
   $('canvas').focus();
   Module.callMain(['--data', DISC]);
+  setTimeout(capCanvas, 0);
 };
 
 // Saves are written by the game whenever it likes; store them regularly.

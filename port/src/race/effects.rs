@@ -3,11 +3,13 @@
 //! tyres' skid marks. Positions are game units (decimetres), speeds game units/s. Each
 //! can be turned off as game.ini [GFX OPTIONS] particles, clouds, skidmarks say.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::engine::mesh::Mesh;
+use crate::engine::mesh::{Mesh, MeshVertex};
 use crate::engine::render::{Renderer, gl_rotate};
 use crate::platform::gl::*;
+use crate::res::image::rgba;
 
 #[derive(Clone, Copy, Default)]
 struct Spark {
@@ -94,6 +96,8 @@ pub struct Effects {
 	pieces: Vec<Piece>,
 	/// the sprays' fractions of a piece
 	owed: [f32; Effects::SCENERY_KINDS as usize],
+	/// Reused expanded-vertex scratch for the batched marks/smoke/pieces draws.
+	verts: RefCell<Vec<MeshVertex>>,
 	rnd: u32,
 }
 
@@ -114,6 +118,7 @@ impl Default for Effects {
 			marks: Vec::new(),
 			pieces: Vec::new(),
 			owed: [0.0; Effects::SCENERY_KINDS as usize],
+			verts: RefCell::new(Vec::new()),
 			rnd: 12345,
 		}
 	}
@@ -172,6 +177,15 @@ const SCENERY_KINDS: [SceneryKind; Effects::SCENERY_KINDS as usize] = [
 	sk(20, 0.7, 0.0, 1.0, 2.0, 1.0, 2.0, 0.0, 0.0, 0.0, Landing::Spray, 50.0), // 0x461570
 	sk(25, 3.7, 1.8, 10.0, 25.0, 0.5, 1.5, 150.0, 0.0, 0.0, Landing::Vanish, 50.0), // 0x461dc0
 ];
+
+fn col4(c: (f32, f32, f32, f32)) -> u32 {
+	let b = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+	rgba(b(c.0), b(c.1), b(c.2), b(c.3))
+}
+
+fn push_vert(verts: &mut Vec<MeshVertex>, p: [f32; 3], uv: [f32; 2], colour: u32) {
+	verts.push(MeshVertex { x: p[0], y: p[1], z: p[2], u: uv[0], v: uv[1], colour, ..Default::default() });
+}
 
 impl Effects {
 	/// The scenery's particles (Par_Leafs, Par_Birds, Par_Mail, Par_Trash, Par_Paper,
@@ -516,34 +530,29 @@ impl Effects {
 		glDisable(GL_ALPHA_TEST); // bind's colour-key test would drop the see-through
 		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 		if !self.marks.is_empty() {
-			glBegin(GL_TRIANGLES);
+			let mut verts = self.verts.borrow_mut();
+			verts.clear();
 			for m in &self.marks {
 				let fade = if self.fade_skidmarks { (1.0 - (time - m.born) / 20.0).clamp(0.0, 1.0) } else { 1.0 };
 				let a = (1.0 - m.alpha as f32 / 255.0) * fade;
-				glColor4f(0.25, 0.25, 0.25, a);
+				let colour = col4((0.25, 0.25, 0.25, a));
 				let n = m.left.len().min(m.right.len());
 				let mut j = 0;
 				while j + 5 < n {
-					let l0 = (m.left[j], m.left[j + 1] + 0.3, m.left[j + 2]);
-					let r0 = (m.right[j], m.right[j + 1] + 0.3, m.right[j + 2]);
-					let l1 = (m.left[j + 3], m.left[j + 4] + 0.3, m.left[j + 5]);
-					let r1 = (m.right[j + 3], m.right[j + 4] + 0.3, m.right[j + 5]);
-					glTexCoord2f(0.453125, 0.15625);
-					glVertex3f(l0.0, l0.1, l0.2);
-					glTexCoord2f(0.539063, 0.15625);
-					glVertex3f(r0.0, r0.1, r0.2);
-					glTexCoord2f(0.453125, 0.15625);
-					glVertex3f(l1.0, l1.1, l1.2);
-					glTexCoord2f(0.539063, 0.15625);
-					glVertex3f(r0.0, r0.1, r0.2);
-					glTexCoord2f(0.453125, 0.15625);
-					glVertex3f(l1.0, l1.1, l1.2);
-					glTexCoord2f(0.539063, 0.15625);
-					glVertex3f(r1.0, r1.1, r1.2);
+					let l0 = [m.left[j], m.left[j + 1] + 0.3, m.left[j + 2]];
+					let r0 = [m.right[j], m.right[j + 1] + 0.3, m.right[j + 2]];
+					let l1 = [m.left[j + 3], m.left[j + 4] + 0.3, m.left[j + 5]];
+					let r1 = [m.right[j + 3], m.right[j + 4] + 0.3, m.right[j + 5]];
+					push_vert(&mut verts, l0, [0.453125, 0.15625], colour);
+					push_vert(&mut verts, r0, [0.539063, 0.15625], colour);
+					push_vert(&mut verts, l1, [0.453125, 0.15625], colour);
+					push_vert(&mut verts, r0, [0.539063, 0.15625], colour);
+					push_vert(&mut verts, l1, [0.453125, 0.15625], colour);
+					push_vert(&mut verts, r1, [0.539063, 0.15625], colour);
 					j += 3;
 				}
 			}
-			glEnd();
+			r.draw_vertices(&verts, None);
 		}
 
 		// Sparks: a red and yellow head with a dark tail fading out.
@@ -580,41 +589,39 @@ impl Effects {
 			if !any {
 				continue;
 			}
-			glBegin(GL_TRIANGLES);
-			for f in &self.puffs {
-				if f.damage != damage {
-					continue;
-				}
-				let fade = 1.0 - f.age / f.life;
-				let h = f.size / 2.0;
-				let mut corner = [[0.0f32; 3]; 4];
-				let sx: [f32; 4] = [-1.0, -1.0, 1.0, 1.0];
-				let sy: [f32; 4] = [-1.0, 1.0, 1.0, -1.0];
-				for c in 0..4 {
-					for a in 0..3 {
-						corner[c][a] = f.p[a] + (cr[a] * sx[c] + cu[a] * sy[c]) * h;
+			{
+				let mut verts = self.verts.borrow_mut();
+				verts.clear();
+				for f in &self.puffs {
+					if f.damage != damage {
+						continue;
+					}
+					let fade = 1.0 - f.age / f.life;
+					let h = f.size / 2.0;
+					let mut corner = [[0.0f32; 3]; 4];
+					let sx: [f32; 4] = [-1.0, -1.0, 1.0, 1.0];
+					let sy: [f32; 4] = [-1.0, 1.0, 1.0, -1.0];
+					for c in 0..4 {
+						for a in 0..3 {
+							corner[c][a] = f.p[a] + (cr[a] * sx[c] + cu[a] * sy[c]) * h;
+						}
+					}
+					let cu_: [f32; 4] = [u0, u0, u1, u1];
+					let cv_: [f32; 4] = [v1, v0, v0, v1];
+					let (center, rim) = if damage {
+						(col4((0.67, 0.67, 0.67, 0.5 * fade)), col4((0.2, 0.2, 0.2, 0.0)))
+					} else {
+						(col4((0.63, 0.63, 0.78, 0.5 * fade)), col4((0.39, 0.39, 0.39, 0.06 * fade)))
+					};
+					for c in 0..4 {
+						let n = (c + 1) % 4;
+						push_vert(&mut verts, f.p, [mid[0], mid[1]], center);
+						push_vert(&mut verts, corner[c], [cu_[c], cv_[c]], rim);
+						push_vert(&mut verts, corner[n], [cu_[n], cv_[n]], rim);
 					}
 				}
-				let cu_: [f32; 4] = [u0, u0, u1, u1];
-				let cv_: [f32; 4] = [v1, v0, v0, v1];
-				let (center, rim) = if damage {
-					((0.67, 0.67, 0.67, 0.5 * fade), (0.2, 0.2, 0.2, 0.0))
-				} else {
-					((0.63, 0.63, 0.78, 0.5 * fade), (0.39, 0.39, 0.39, 0.06 * fade))
-				};
-				for c in 0..4 {
-					let n = (c + 1) % 4;
-					glColor4f(center.0, center.1, center.2, center.3);
-					glTexCoord2f(mid[0], mid[1]);
-					glVertex3f(f.p[0], f.p[1], f.p[2]);
-					glColor4f(rim.0, rim.1, rim.2, rim.3);
-					glTexCoord2f(cu_[c], cv_[c]);
-					glVertex3f(corner[c][0], corner[c][1], corner[c][2]);
-					glTexCoord2f(cu_[n], cv_[n]);
-					glVertex3f(corner[n][0], corner[n][1], corner[n][2]);
-				}
+				r.draw_vertices(&verts, None);
 			}
-			glEnd();
 		}
 		glColor4f(1.0, 1.0, 1.0, 1.0);
 		glDisable(GL_BLEND);
@@ -638,7 +645,8 @@ impl Effects {
 		// sand and mud.
 		if !self.pieces.is_empty() {
 			r.bind(self.sfx_tex);
-			glBegin(GL_TRIANGLES);
+			let mut verts = self.verts.borrow_mut();
+			verts.clear();
 			for q in &self.pieces {
 				let Some(m) = &self.scenery_meshes[q.kind as usize][q.frame as usize] else { continue };
 				if m.indices.is_empty() {
@@ -646,14 +654,12 @@ impl Effects {
 				}
 				// glTranslate(p) * glRotate(y) * glRotate(x) * glRotate(z) * glScale(s):
 				// scale the local vertex, rotate around z, x then y, then translate.
-				let az = q.rot[2];
-				let ax = q.rot[0];
-				let ay = q.rot[1];
-				let (sz, cz) = az.sin_cos();
-				let (sx, cx) = ax.sin_cos();
-				let (sy, cy) = ay.sin_cos();
+				let (sz, cz) = q.rot[2].sin_cos();
+				let (sx, cx) = q.rot[0].sin_cos();
+				let (sy, cy) = q.rot[1].sin_cos();
 				let mut i = 0;
 				while i + 2 < m.indices.len() {
+					let mut tri = [MeshVertex::default(); 3];
 					let mut ok = true;
 					for t in 0..3 {
 						let vi = m.indices[i + t] as usize;
@@ -664,30 +670,37 @@ impl Effects {
 						let mut x = v.x * q.scale[0];
 						let mut y = v.y * q.scale[1];
 						let mut z = v.z * q.scale[2];
-						// rotate around z
 						let (nx, ny) = (x * cz - y * sz, x * sz + y * cz);
 						x = nx;
 						y = ny;
-						// rotate around x
 						let (ny, nz) = (y * cx - z * sx, y * sx + z * cx);
 						y = ny;
 						z = nz;
-						// rotate around y
 						let (nx, nz) = (x * cy + z * sy, -x * sy + z * cy);
 						x = nx;
 						z = nz;
-						let c = v.colour.to_ne_bytes();
-						glColor4ub(c[0], c[1], c[2], c[3]);
-						glTexCoord2f(v.u, v.v);
-						glVertex3f(q.p[0] + x, q.p[1] + y, q.p[2] + z);
+						tri[t] = MeshVertex {
+							x: q.p[0] + x,
+							y: q.p[1] + y,
+							z: q.p[2] + z,
+							u: v.u,
+							v: v.v,
+							colour: v.colour,
+							..Default::default()
+						};
 					}
 					if !ok {
 						break;
 					}
+					if verts.len() > 60000 {
+						r.draw_vertices(&verts, None);
+						verts.clear();
+					}
+					verts.extend_from_slice(&tri);
 					i += 3;
 				}
 			}
-			glEnd();
+			r.draw_vertices(&verts, None);
 			glColor4f(1.0, 1.0, 1.0, 1.0);
 		}
 	}

@@ -2,11 +2,14 @@
 //! the camera. The game's world is left-handed (Direct3D: x right, y up, z forward); the
 //! camera mirrors it in z for OpenGL, so everything else works in the game's coordinates.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
+use std::rc::Rc;
 
 use crate::engine::mesh::{Mesh, MeshVertex};
-use crate::engine::road::RoadChunk;
+use crate::engine::road::{RoadChunk, RoadQuad};
 use crate::engine::texture::TextureManager;
 use crate::platform::gl::*;
 
@@ -16,11 +19,14 @@ pub struct Renderer<'a> {
 	pub textures: &'a TextureManager,
 	/// the camera, game coordinates
 	pub eye: [f32; 3],
+	/// Road chunk lists as vertex-array meshes, built once (by chunk address) instead of
+	/// emitting every road vertex through immediate mode each frame.
+	chunk_cache: RefCell<BTreeMap<usize, [Option<Rc<Mesh>>; 4]>>,
 }
 
 impl<'a> Renderer<'a> {
 	pub fn new(textures: &'a TextureManager) -> Self {
-		Renderer { textures, eye: [0.0; 3] }
+		Renderer { textures, eye: [0.0; 3], chunk_cache: RefCell::new(BTreeMap::new()) }
 	}
 
 	/// Binds a texture (0: none), with alpha testing for colour-keyed ones.
@@ -74,10 +80,57 @@ impl<'a> Renderer<'a> {
 		glDisableClientState(GL_VERTEX_ARRAY);
 	}
 
+	/// Draws already-expanded triangles from client arrays. The texture must already be
+	/// bound (bind() sets the alpha test we may then want to override).
+	pub fn draw_vertices(&self, verts: &[MeshVertex], tint: Option<&[f32; 4]>) {
+		if verts.is_empty() {
+			return;
+		}
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		let v = verts.as_ptr() as *const u8;
+		let stride = size_of::<MeshVertex>() as GLsizei;
+		if let Some(tint) = tint {
+			glColor4f(tint[0], tint[1], tint[2], tint[3]);
+		} else {
+			glEnableClientState(GL_COLOR_ARRAY);
+			glColorPointer(
+				4,
+				GL_UNSIGNED_BYTE,
+				stride,
+				v.wrapping_add(offset_of!(MeshVertex, colour)) as *const c_void,
+			);
+		}
+		glVertexPointer(3, GL_FLOAT, stride, v.wrapping_add(offset_of!(MeshVertex, x)) as *const c_void);
+		glTexCoordPointer(2, GL_FLOAT, stride, v.wrapping_add(offset_of!(MeshVertex, u)) as *const c_void);
+		glDrawArrays(GL_TRIANGLES, 0, verts.len() as GLsizei);
+		glDisableClientState(GL_COLOR_ARRAY);
+		glColor4f(1.0, 1.0, 1.0, 1.0);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		glDisableClientState(GL_VERTEX_ARRAY);
+	}
+
 	/// A chunk's four lists with the stage's road, grass, second grass and rail textures.
 	pub fn draw_chunk(&self, c: &RoadChunk, tex: &[u32; 4]) {
+		// Build (once) the vertex-array form of each list; None for a list too large for
+		// u16 indices, which falls back to immediate mode below.
+		let key = c as *const RoadChunk as usize;
+		{
+			let mut cache = self.chunk_cache.borrow_mut();
+			let entry = cache.entry(key).or_insert_with(|| [None, None, None, None]);
+			for l in 0..4 {
+				if !c.lists[l].is_empty() && entry[l].is_none() {
+					entry[l] = chunk_list_mesh(&c.lists[l]);
+				}
+			}
+		}
 		for l in 0..4 {
 			if c.lists[l].is_empty() {
+				continue;
+			}
+			let mesh = self.chunk_cache.borrow().get(&key).and_then(|e| e[l].clone());
+			if let Some(mesh) = mesh {
+				self.draw_mesh(&mesh, tex[l], None);
 				continue;
 			}
 			self.bind(tex[l]);
@@ -94,6 +147,35 @@ impl<'a> Renderer<'a> {
 			glEnd();
 		}
 	}
+}
+
+/// One road list as an indexed mesh; None if its vertices overflow u16 indices.
+fn chunk_list_mesh(list: &[RoadQuad]) -> Option<Rc<Mesh>> {
+	let mut vertices: Vec<MeshVertex> = Vec::with_capacity(list.len() * 4);
+	let mut indices: Vec<u16> = Vec::with_capacity(list.len() * 6);
+	for q in list {
+		if vertices.len() + 4 > u16::MAX as usize {
+			return None;
+		}
+		let base = vertices.len() as u16;
+		for v in &q.v {
+			vertices.push(MeshVertex {
+				x: v.x,
+				y: v.y,
+				z: v.z,
+				nx: 0.0,
+				ny: 0.0,
+				nz: 0.0,
+				u: v.u,
+				v: v.v,
+				colour: v.colour,
+			});
+		}
+		for &t in &q.tri {
+			indices.push(base + t as u16);
+		}
+	}
+	Some(Rc::new(Mesh { vertices, indices, ..Default::default() }))
 }
 
 pub fn gl_perspective(fov_y: f32, aspect: f32, znear: f32, zfar: f32) {

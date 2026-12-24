@@ -2386,7 +2386,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			autopilot = false;
 		}
 		let now = sys_ticks();
-		let mut frame_dt = (now.wrapping_sub(last) as f32 / 1000.0).min(0.1);
+		// A quarter second at most: below 4 fps the race runs in slow motion, but a longer
+		// catch-up burst would spiral. (At a healthy frame rate this never binds.)
+		let mut frame_dt = (now.wrapping_sub(last) as f32 / 1000.0).min(0.25);
 		if warning_left > 0.0 && hud.requestor == 0 {
 			warning_left -= frame_dt;
 			frame_dt = 0.0;

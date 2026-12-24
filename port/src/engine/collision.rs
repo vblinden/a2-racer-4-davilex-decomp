@@ -33,6 +33,11 @@ struct Tri {
 	normal: [f32; 3],
 	list: i32,
 	colour: u32,
+	/// Footprint bounds, for rejecting most triangles before the barycentric test.
+	minx: f32,
+	maxx: f32,
+	minz: f32,
+	maxz: f32,
 }
 
 /// An upright triangle, seen from the side: its base edge in the ground plane, and its
@@ -44,6 +49,9 @@ struct Wall {
 	z0: f32,
 	x1: f32,
 	z1: f32,
+	ex: f32,
+	ez: f32,
+	l2: f32,
 	s: [f32; 3],
 	y: [f32; 3],
 	ymin: f32,
@@ -238,7 +246,18 @@ impl CollisionWorld {
 		two_sided: bool,
 	) {
 		let c = &mut self.chunks[chunk as usize];
-		let mut tr = Tri { a: *a, b: *b, c: *c3, normal: [0.0; 3], list: 0, colour: 0 };
+		let mut tr = Tri {
+			a: *a,
+			b: *b,
+			c: *c3,
+			normal: [0.0; 3],
+			list: 0,
+			colour: 0,
+			minx: min3(a[0], b[0], c3[0]),
+			maxx: max3(a[0], b[0], c3[0]),
+			minz: min3(a[2], b[2], c3[2]),
+			maxz: max3(a[2], b[2], c3[2]),
+		};
 		let mut u = [0f32; 3];
 		let mut w = [0f32; 3];
 		for k in 0..3 {
@@ -290,6 +309,9 @@ impl CollisionWorld {
 			z0: e[best][0][2],
 			x1: e[best][1][0],
 			z1: e[best][1][2],
+			ex: e[best][1][0] - e[best][0][0],
+			ez: e[best][1][2] - e[best][0][2],
+			l2: bl,
 			ymin: min3(tr.a[1], tr.b[1], tr.c[1]),
 			ymax: max3(tr.a[1], tr.b[1], tr.c[1]),
 			..Wall::default()
@@ -363,6 +385,9 @@ impl CollisionWorld {
 		for k in -NEAR..=NEAR {
 			let c = &self.chunks[(((chunk + k) % n + n) % n) as usize];
 			for t in &c.ground {
+				if x < t.minx - 1e-4 || x > t.maxx + 1e-4 || z < t.minz - 1e-4 || z > t.maxz + 1e-4 {
+					continue;
+				}
 				let Some(y) = height_in(&t.a, &t.b, &t.c, x, z) else {
 					continue;
 				};
@@ -389,9 +414,13 @@ impl CollisionWorld {
 				if w.ymax < y0 || w.ymin > y1 {
 					continue;
 				}
-				let ex = w.x1 - w.x0;
-				let ez = w.z1 - w.z0;
-				let l2 = ex * ex + ez * ez;
+				let (ex, ez, l2) = if w.l2 > 0.0 {
+					(w.ex, w.ez, w.l2)
+				} else {
+					let ex = w.x1 - w.x0;
+					let ez = w.z1 - w.z0;
+					(ex, ez, ex * ex + ez * ez)
+				};
 				let mut t = ((*x - w.x0) * ex + (*z - w.z0) * ez) / l2;
 				t = t.clamp(0.0, 1.0);
 				let Some((bottom, top)) = w.extent(t) else {
