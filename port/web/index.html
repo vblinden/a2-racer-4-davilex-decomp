@@ -396,7 +396,13 @@ window.addEventListener('resize', () => setTimeout(capCanvas, 0));
 document.addEventListener('fullscreenchange', () => setTimeout(capCanvas, 0));
 
 $('fullscreen').onclick = () => {
-  Module.requestFullscreen?.(false, false);
+  // Plain DOM fullscreen on the stage (Emscripten's Module.requestFullscreen does not
+  // exist in current builds, and it would reparent the canvas into a fresh div).
+  if (document.fullscreenElement) {
+    document.exitFullscreen?.();
+  } else {
+    $('stage').requestFullscreen?.()?.catch?.(() => {});
+  }
   $('canvas').focus();
 };
 document.addEventListener('fullscreenchange', () => $('canvas').focus());

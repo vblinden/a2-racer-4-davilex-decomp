@@ -79,6 +79,7 @@ pub type SysScreenshotFn = fn(&str);
 #[cfg(target_os = "emscripten")]
 unsafe extern "C" {
 	fn a2_wait_frame();
+	fn emscripten_get_canvas_element_size(target: *const std::ffi::c_char, width: *mut i32, height: *mut i32) -> i32;
 }
 
 /// Events SDL makes from touches, and the script's clicks.
@@ -456,15 +457,36 @@ fn map_mouse(s: &State, x: &mut i32, y: &mut i32) {
 	if s.gl_context.is_null() {
 		return; // SDL_RenderSetLogicalSize already did it
 	}
-	let (mut w, mut h) = (0, 0);
-	// SAFETY: the window exists while there is a GL context.
-	unsafe { SDL_GetWindowSize(s.window, &mut w, &mut h) };
+	// In the browser the events arrive in drawing-buffer pixels (the page caps the
+	// buffer at 800x600 while SDL's window size stays the CSS size), so map from there.
+	#[cfg(target_os = "emscripten")]
+	let (w, h) = drawable_size(s);
+	#[cfg(not(target_os = "emscripten"))]
+	let (w, h) = {
+		let (mut w, mut h) = (0, 0);
+		// SAFETY: the window exists while there is a GL context.
+		unsafe { SDL_GetWindowSize(s.window, &mut w, &mut h) };
+		(w, h)
+	};
 	let r = fit_4_3(w, h);
 	*x = if r.w != 0 { (*x - r.x) * SCREEN_W / r.w } else { 0 };
 	*y = if r.h != 0 { (*y - r.y) * SCREEN_H / r.h } else { 0 };
 }
 
 fn drawable_size(s: &State) -> (i32, i32) {
+	// The page caps the canvas backing store at 800x600 (see capCanvas in web/index.html);
+	// SDL's own notion of the window size is the CSS size, which would letterbox against
+	// a larger viewport than the buffer and crop the picture. Ask the canvas itself.
+	#[cfg(target_os = "emscripten")]
+	{
+		let target = CString::new("#canvas").unwrap_or_default();
+		let (mut w, mut h) = (0, 0);
+		// SAFETY: "#canvas" is the game's canvas; w/h are valid out-pointers.
+		let r = unsafe { emscripten_get_canvas_element_size(target.as_ptr(), &mut w, &mut h) };
+		if r == 0 && w > 0 && h > 0 {
+			return (w, h);
+		}
+	}
 	let (mut w, mut h) = (0, 0);
 	// SAFETY: the window exists while there is a GL context.
 	unsafe { SDL_GL_GetDrawableSize(s.window, &mut w, &mut h) };
