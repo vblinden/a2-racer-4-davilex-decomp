@@ -608,7 +608,8 @@ impl Form {
 			let clickable = c.kind == Control::BUTTON
 				|| c.kind == Control::RADIO
 				|| c.kind == Control::CHECK
-				|| (c.kind == Control::LABEL && !c.on_click.is_empty());
+				|| ((c.kind == Control::LABEL || c.kind == Control::IMAGE || c.kind == Control::GRAPHIC)
+					&& !c.on_click.is_empty());
 			if clickable && self.hit(c, inp.mouse_x, inp.mouse_y) {
 				self.hover = i as i32;
 				break;

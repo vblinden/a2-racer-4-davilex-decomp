@@ -220,15 +220,7 @@ impl WinHelp {
 				best = Some(t);
 			}
 		}
-		let mut best = best?;
-		if c - best.offset > 4096 {
-			for t in &self.topics {
-				if t.offset > best.offset {
-					best = t;
-					break;
-				}
-			}
-		}
+		let best = best?;
 		Some((best.title.clone(), best.text.clone()))
 	}
 }

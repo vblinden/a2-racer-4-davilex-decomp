@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use crate::audio::mixer::{Mixer, Sample};
 use crate::menu::canvas::Canvas;
-use crate::platform::sys::{KEY_NONE, SysInput, sys_poll, sys_present, sys_quit_requested, sys_sleep, sys_ticks};
+use crate::platform::sys::{
+	KEY_NONE, KEY_SPACE, SysInput, sys_poll, sys_present, sys_quit_requested, sys_sleep, sys_ticks,
+};
 use crate::res::image::{Image, rgb};
 use crate::third_party::pl_mpeg::{Plm, frame_to_rgba};
 
@@ -340,7 +342,8 @@ pub fn play_mpeg(path: &str, cv: &RefCell<Canvas>) -> bool {
 	let mut shown = false;
 	while !sys_quit_requested() {
 		sys_poll(&mut inp);
-		if inp.key != KEY_NONE || inp.mouse_clicked {
+		// Any key but Space (or a click) stops the film (TfrmIntro.FormKeyDown).
+		if (inp.key != KEY_NONE && inp.key != KEY_SPACE) || inp.mouse_clicked {
 			break;
 		}
 		let now = sys_ticks().wrapping_sub(start) as f64 / 1000.0;

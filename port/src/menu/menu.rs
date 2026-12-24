@@ -518,6 +518,7 @@ enum Act {
 	BuyTuneUp,
 	Advance,
 	WinFinalNext,
+	ResultsNext,
 	IntroSkip,
 	OpenPlayers,
 	Pick(String),
@@ -528,6 +529,7 @@ enum Act {
 	SetControl(i32),
 	Click(F, String),
 	ShowVideo,
+	Video3dToggle,
 	OpenOptions,
 	SliderMusic,
 	SliderSound,
@@ -634,7 +636,7 @@ fn ratings(f: &mut Form, res: &mut MenuResources, cc: &StaticCharacter) {
 	for row in 0..4 {
 		for k in 0..values[row as usize].min(9) {
 			f.extras.push(Extra {
-				img: res.image("redin_up.tga"),
+				img: res.image("klrondje.tga"),
 				x: a00.0 + k * (a01.0 - a00.0),
 				y: a00.1 + row * (a10.1 - a00.1),
 			});
@@ -732,6 +734,8 @@ struct Menu {
 	intro_leave: f32,
 	/// the race just won finished the Tour
 	tour_done: bool,
+	/// a finished Tour race's outcome screen, shown after the Results screen
+	pending_outcome: Option<Screen>,
 	later: Later,
 	final_sample: i32,
 	final_next: f32,
@@ -855,6 +859,10 @@ impl Menu {
 			c.checked = !quick;
 		}
 		self.set_graphic(F::Main, "imgItem", if quick { "quick.tga" } else { "tour.tga" });
+		if let Some(c) = self.main.get("lblTitle") {
+			let fmt = self.menu_ini.get_or("MENUSTRINGS", "9", "Welkom %s!");
+			c.caption = fmt.replace("%s", &self.save.name);
+		}
 	}
 
 	/// The track records (menu.ini [HIGHSCORES]: <track>= best lap in ms, name<track>=);
@@ -876,8 +884,8 @@ impl Menu {
 
 	fn show_record(&mut self, f: F, t: i32) {
 		let rec = self.record(t);
-		let time = rec.as_ref().map(|r| self.format_ms(r.0)).unwrap_or_default();
-		let name = rec.map(|r| r.1).unwrap_or_default();
+		let time = rec.as_ref().map(|r| self.format_ms(r.0)).unwrap_or_else(|| self.format_ms(0));
+		let name = rec.map(|r| r.1).unwrap_or_else(|| "<no name>".to_string());
 		if let Some(c) = self.form(f).get("lblTime") {
 			c.caption = time;
 			c.visible = true;
@@ -941,6 +949,7 @@ impl Menu {
 	}
 
 	fn show_difficulty(&mut self) {
+		self.diff.background = self.res.image(if self.quick { "quickdif.bmp" } else { "difficul.bmp" });
 		const OPTS: [&str; 3] = ["optEasy", "optMedium", "optHard"];
 		for k in 0..3 {
 			let on = k as i32 == self.difficulty;
@@ -1002,6 +1011,7 @@ impl Menu {
 		}
 		let n = self.info.quick_tracks.len();
 		let t = self.info.quick_tracks[self.track_ix % n];
+		self.save.track_to_drive = t;
 		let tr = self.info.track(t).clone();
 		self.set_graphic(F::Qr, "imgTrackName", &numbered("trname", t, ".tga"));
 		if let Some(c) = self.qr.get("lblType") {
@@ -1045,6 +1055,8 @@ impl Menu {
 	/// (the winner's, then the others' differences), the player's row highlighted, the
 	/// winner's picture; QUICKRES.bmp after a quick race.
 	fn show_results(&mut self) {
+		self.results.background = self.res.image(if self.quick { "quickres.bmp" } else { "results.bmp" });
+		self.voice.play("aud2.wav");
 		self.results.extras.clear();
 		let pt = self.results.get("lblTopImage").cloned();
 		let p2 = self.results.get("lbl2ndImage").cloned();
@@ -1058,10 +1070,14 @@ impl Menu {
 			return;
 		}
 		let step = second.y - top.y;
-		self.set_graphic(F::Results, "imgItem", &numbered("win_ch", self.last.order[0].car, ".tga"));
+		self.set_graphic(
+			F::Results,
+			"imgItem",
+			&numbered("win_ch", self.static_char_of_car(self.last.order[0].car), ".tga"),
+		);
 		for k in 0..self.last.order.len() {
 			let e = self.last.order[k].clone();
-			let img = self.res.image(&numbered("res_ch", e.car, ".tga"));
+			let img = self.res.image(&numbered("res_ch", self.static_char_of_car(e.car), ".tga"));
 			self.results.extras.push(Extra { img, x: top.x, y: top.y + step * k as i32 });
 			let t = ((if k == 0 { e.time } else { e.time - self.last.order[0].time }) * 100.0 + 0.5) as i32;
 			let buf = format!("{}{}:{:02}:{:02}", if k != 0 { "+" } else { "" }, t / 6000, t / 100 % 60, t % 100);
@@ -1080,6 +1096,12 @@ impl Menu {
 			f.x = focus.x;
 			f.y = focus.y + step * (position - 1);
 		}
+	}
+
+	/// The static character index for a game car id (results portraits are named
+	/// by static index; the download character is static 8 but game car 7).
+	fn static_char_of_car(&self, car: i32) -> i32 {
+		self.info.chars.iter().find(|(_, c)| c.car == car).map(|(k, _)| *k).unwrap_or(car)
 	}
 
 	fn tour_ch(&self) -> i32 {
@@ -1110,6 +1132,16 @@ impl Menu {
 		let cc = self.info.character(ch).clone();
 		caption(&mut self.character, "lblTextBlock", &cc.story);
 		ratings(&mut self.character, &mut self.res, &cc);
+		// The Tour tracks driven so far, on the character's track row.
+		let driven = self.cr().next_track.max(0) as usize;
+		let d0 = anchor(&mut self.character, "lblAncTrackInd00");
+		let d1 = anchor(&mut self.character, "lblAncTrackInd01");
+		if let (Some(d0), Some(d1)) = (d0, d1) {
+			for k in 0..driven.min(self.info.tour_tracks.len()) {
+				let img = self.res.image("butbigci.tga");
+				self.character.extras.push(Extra { img, x: d0.0 + k as i32 * (d1.0 - d0.0), y: d0.1 });
+			}
+		}
 	}
 
 	/// TfrmTrack.FormShow: the character's next undriven track; once the Tour is done, the
@@ -1153,6 +1185,7 @@ impl Menu {
 		// TfrmTrack.timCycler: every two seconds, starting two seconds after it shows.
 		self.next_cycle = sys_ticks().wrapping_add(2000);
 		let t = self.tour_tr();
+		self.save.track_to_drive = t;
 		let tr = self.info.track(t).clone();
 		self.set_graphic(F::Track, "imgTrackName", &numbered("trname", t, ".tga"));
 		self.set_graphic(F::Track, "imgTrack1", &(numbered("ttc", t, "") + &numbered("_", self.cycle, ".tga")));
@@ -1174,44 +1207,47 @@ impl Menu {
 			c.caption = tr.r#type.clone();
 		}
 		caption(&mut self.trackf, "lblTextBlock", &tr.story);
-		// "%s Plaats" with the qualifying place (menu.ini [ordinalnumbers]); none for a chase.
+		// "%s Plaats" with the qualifying place (menu.ini [ordinalnumbers]); a chase
+		// shows "Ontsnappen" (MENUSTRINGS 8) instead.
 		let qualify = if !tr.chase {
 			let q = tr.qualify_position[clamp(self.difficulty, 0, 2) as usize] + 1;
 			let fmt = self.menu_ini.get("MENUSTRINGS", "14");
 			let ord = self.menu_ini.get("ordinalnumbers", &q.to_string());
 			replace_s(&fmt, &ord).unwrap_or(ord)
 		} else {
-			String::new()
+			self.menu_ini.get_or("MENUSTRINGS", "8", "Ontsnappen")
 		};
 		if let Some(c) = self.trackf.get("lblQualify") {
 			c.caption = qualify;
 		}
-		// The stages driven so far, and this one, on the row of dots.
+		// The stages driven so far on the row of dots, the focus on this one.
 		self.trackf.extras.clear();
 		let driven = self.cr().next_track.max(0) as usize;
 		let d0 = anchor(&mut self.trackf, "lblAncTrackInd00");
 		let d1 = anchor(&mut self.trackf, "lblAncTrackInd01");
 		if let (Some(d0), Some(d1)) = (d0, d1) {
-			for k in 0..self.info.tour_tracks.len() {
-				if k < driven || k == self.tour_ix {
-					let img = self.res.image("redin_up.tga");
-					self.trackf.extras.push(Extra { img, x: d0.0 + k as i32 * (d1.0 - d0.0), y: d0.1 });
-				}
+			for k in 0..driven.min(self.info.tour_tracks.len()) {
+				let img = self.res.image("butbigci.tga");
+				self.trackf.extras.push(Extra { img, x: d0.0 + k as i32 * (d1.0 - d0.0), y: d0.1 });
+			}
+			if let Some(f) = self.trackf.get("imgFocus") {
+				f.picture = self.res.image("indfocus.tga");
+				f.visible = true;
+				f.x = d0.0 + self.tour_ix as i32 * (d1.0 - d0.0);
+				f.y = d0.1;
 			}
 		}
-		// Earlier tracks can be driven again, later ones not yet (FUN_00499f80).
+		// Earlier tracks can be driven again, later ones not yet (FUN_00499f80):
+		// the buttons disable rather than vanish.
 		let last = driven.min(self.info.tour_tracks.len().wrapping_sub(1));
 		let tour_ix = self.tour_ix;
 		if let Some(c) = self.trackf.get("btnPrevTrack") {
-			c.visible = tour_ix > 0;
+			c.enabled = tour_ix > 0;
 		}
 		if let Some(c) = self.trackf.get("btnNextTrack") {
-			c.visible = tour_ix < last;
+			c.enabled = tour_ix < last;
 		}
 		self.show_record(F::Track, t);
-		if let Some(c) = self.trackf.get("imgFocus") {
-			c.visible = false;
-		}
 	}
 
 	/// The garage (TfrmGarage): tune-ups for this race, paid from the character's money;
@@ -1264,10 +1300,20 @@ impl Menu {
 				return;
 			};
 			for j in 0..9 {
-				let img = if j < value {
-					Some(if j < value + delta { "redin_up.tga" } else { "blind_up.tga" })
+				// Kept dots klrondje, lost redin_up, gained blind_up
+				// (FormTwoWay FUN_0049180c).
+				let img = if delta >= 0 {
+					if j < value {
+						Some("klrondje.tga")
+					} else if j < value + delta {
+						Some("blind_up.tga")
+					} else {
+						None
+					}
 				} else if j < value + delta {
 					Some("klrondje.tga")
+				} else if j < value {
+					Some("redin_up.tga")
 				} else {
 					None
 				};
@@ -1280,7 +1326,7 @@ impl Menu {
 		for r in 0..4 {
 			row(self, r, have[r as usize], add[r as usize]);
 		}
-		row(self, 4, (cr.turbo * 9 + 50) / 100, if tuneup == 4 { 1 } else { 0 });
+		row(self, 4, cr.turbo * 9 / 100, if tuneup == 4 { 1 } else { 0 });
 		if let Some(c) = self.garage.get("btnBuyTuneUp") {
 			c.enabled = if tuneup == 4 { cr.turbo < 100 } else { tuneup < 4 && cr.upgrades[tuneup] == 0 };
 		}
@@ -1295,41 +1341,46 @@ impl Menu {
 		self.tour_ix = next.min(self.info.tour_tracks.len().wrapping_sub(1));
 		if self.tour_done {
 			self.tour_done = false;
-			let ch = self.tour_ch();
-			// The winner's film (medWinner: CH<nn>.avi between the anchors); without it, the
-			// character's winning picture where WinNormal has it.
-			self.win_final.extras.clear();
-			self.final_frame = None;
-			self.final_film_on = self.final_film.open(&find_file_ci(&self.menu_dir, &numbered("CH", ch, ".avi")));
-			let tl = anchor(&mut self.win_final, "lblAncTopLeft");
-			let br = anchor(&mut self.win_final, "lblAncBottomRight");
-			let at = anchor(&mut self.win, "imgItem");
-			if let (true, Some(tl), Some(br)) = (self.final_film_on, tl, br) {
-				self.final_film_start = sys_ticks();
-				let mut frame = Image::default();
-				self.final_film.seek(0, &mut frame);
-				self.final_frame = Some(self.win_final.extras.len());
-				self.win_final.extras.push(Extra {
-					img: Some(Rc::new(frame)),
-					x: (tl.0 + br.0 - self.final_film.width()) / 2,
-					y: (tl.1 + br.1 - self.final_film.height()) / 2,
-				});
-			} else if let Some(at) = at {
-				let img = self.res.image(&numbered("win_ch", ch, ".tga"));
-				self.win_final.extras.push(Extra { img, x: at.0, y: at.1 });
-			}
-			let win = self.info.character(ch).win.clone();
-			caption(&mut self.win_final, "lblTextBlock", &win);
-			// FormShowScreen, timSample1, timSample2: D.T. Harry (CDW07_04), the winner
-			// (CCW08_<character>), then CCW08_05, each 1.5 s after the last ended.
-			self.final_sample = 0;
-			self.final_next = 0.0;
-			self.screen = Screen::WinFinal;
+			self.setup_win_final();
 		} else {
 			self.intro_leave = 3.5;
 			self.voice.play("nexttr.wav");
 			self.screen = Screen::TrackIntro;
 		}
+	}
+
+	/// The Tour won: WinFinal with the winner's film or picture.
+	fn setup_win_final(&mut self) {
+		let ch = self.tour_ch();
+		// The winner's film (medWinner: CH<nn>.avi between the anchors); without it, the
+		// character's winning picture where WinNormal has it.
+		self.win_final.extras.clear();
+		self.final_frame = None;
+		self.final_film_on = self.final_film.open(&find_file_ci(&self.menu_dir, &numbered("CH", ch, ".avi")));
+		let tl = anchor(&mut self.win_final, "lblAncTopLeft");
+		let br = anchor(&mut self.win_final, "lblAncBottomRight");
+		let at = anchor(&mut self.win, "imgItem");
+		if let (true, Some(tl), Some(br)) = (self.final_film_on, tl, br) {
+			self.final_film_start = sys_ticks();
+			let mut frame = Image::default();
+			self.final_film.seek(0, &mut frame);
+			self.final_frame = Some(self.win_final.extras.len());
+			self.win_final.extras.push(Extra {
+				img: Some(Rc::new(frame)),
+				x: (tl.0 + br.0 - self.final_film.width()) / 2,
+				y: (tl.1 + br.1 - self.final_film.height()) / 2,
+			});
+		} else if let Some(at) = at {
+			let img = self.res.image(&numbered("win_ch", ch, ".tga"));
+			self.win_final.extras.push(Extra { img, x: at.0, y: at.1 });
+		}
+		let win = self.info.character(ch).win.clone();
+		caption(&mut self.win_final, "lblTextBlock", &win);
+		// FormShowScreen, timSample1, timSample2: D.T. Harry (CDW07_04), the winner
+		// (CCW08_<character>), then CCW08_05, each 1.5 s after the last ended.
+		self.final_sample = 0;
+		self.final_next = 0.0;
+		self.screen = Screen::WinFinal;
 	}
 
 	fn tour_outcome(&mut self, r: &RaceResult) {
@@ -1363,6 +1414,12 @@ impl Menu {
 		self.save.tour_track = self.tour_ix as i32;
 		self.store_player();
 		if tr.chase {
+			// The last Tour race won: straight to WinFinal, no WinChase first.
+			if r.finished && self.tour_done {
+				self.tour_done = false;
+				self.setup_win_final();
+				return;
+			}
 			let f = if r.finished { F::WinChase } else { F::LoseChase };
 			self.set_graphic(f, "imgTrackName", &numbered("trname", t, ".tga"));
 			self.set_graphic(f, "imgItem", if r.finished { "copangry.tga" } else { "cophappy.tga" });
@@ -1372,6 +1429,7 @@ impl Menu {
 			return;
 		}
 		let winner = if r.order.is_empty() { ch } else { r.order[0].car };
+		let outcome;
 		if r.finished && place == 1 {
 			self.set_graphic(F::Win, "imgTrackName", &numbered("trname", t, ".tga"));
 			self.set_graphic(F::Win, "imgItem", &numbered("win_ch", ch, ".tga"));
@@ -1383,22 +1441,35 @@ impl Menu {
 			}
 			self.voice.say("CDW", ch);
 			self.say_later("CDW07_", t, Screen::Win);
-			self.screen = Screen::Win;
+			outcome = Screen::Win;
 		} else if r.finished && place - 1 <= qualify_position {
 			self.set_graphic(F::Qualify, "imgTrackName", &numbered("trname", t, ".tga"));
-			self.set_graphic(F::Qualify, "imgItem", &numbered("win_ch", winner, ".tga"));
-			self.set_graphic(F::Qualify, "imgWinnerName", &numbered("chara_", winner, ".tga"));
+			let winner_static = self.static_char_of_car(winner);
+			self.set_graphic(F::Qualify, "imgItem", &numbered("win_ch", winner_static, ".tga"));
+			self.set_graphic(F::Qualify, "imgWinnerName", &numbered("chara_", winner_static, ".tga"));
 			caption(&mut self.qualify, "lblTextBlock", &tr.qualify);
 			self.voice.say("CDW", winner);
 			self.say_later("CDQ07_", t, Screen::Qualify);
-			self.screen = Screen::Qualify;
+			outcome = Screen::Qualify;
 		} else {
 			self.set_graphic(F::Lose, "imgTrackName", &numbered("trname", t, ".tga"));
 			self.set_graphic(F::Lose, "imgItem", &numbered("los_ch", ch, ".tga"));
 			caption(&mut self.lose, "lblTextBlock", &tr.lose);
 			self.voice.say("CDL", ch);
 			self.say_later("CDL07_", t, Screen::Lose);
-			self.screen = Screen::Lose;
+			outcome = Screen::Lose;
+		}
+		// FlowTour: a finished race shows the Results screen first (its Next goes
+		// to the outcome); a race not finished goes back to the Track screen.
+		if r.finished {
+			self.last = r.clone();
+			self.pending_outcome = Some(outcome);
+			self.results.controls.retain(|c| !c.name.starts_with("row"));
+			self.show_results();
+			self.screen = Screen::Results;
+		} else {
+			self.show_tour_track();
+			self.screen = Screen::Track;
 		}
 	}
 
@@ -1457,8 +1528,10 @@ impl Menu {
 		self.store_player();
 		self.save.defaults(&self.static_ini, self.info.tour_chars.len() as i32);
 		self.save.name = name.chars().take(SaveGame::NAME_LENGTH as usize).collect();
-		self.save.tour_char = list_index(&self.info.tour_chars, self.info.tour_default_char, 0) as i32;
-		self.save.quick_char = list_index(&self.info.quick_chars, self.info.quick_default_char, 0) as i32;
+		// DEFAULTCHAR is a list index, not a character id (static.ini TOURRACE
+		// DEFAULTCHAR=2 is Katharina, the third Tour character).
+		self.save.tour_char = clamp(self.info.tour_default_char, 0, (self.info.tour_chars.len() as i32 - 1).max(0));
+		self.save.quick_char = clamp(self.info.quick_default_char, 0, (self.info.quick_chars.len() as i32 - 1).max(0));
 		self.current = n;
 		self.apply_player();
 		self.store_player();
@@ -1576,7 +1649,7 @@ impl Menu {
 		}
 	}
 
-	fn show_video(&mut self) {
+	fn show_video(&mut self, auto_medium: bool) {
 		let d3 = checked(&mut self.options, "chkVideo3d");
 		if let Some(c) = self.options.get("optVideoLow") {
 			c.enabled = !d3;
@@ -1584,7 +1657,12 @@ impl Menu {
 		if let Some(c) = self.options.get("optVideoHigh") {
 			c.enabled = d3;
 		}
-		if (!d3 && checked(&mut self.options, "optVideoHigh")) || (d3 && checked(&mut self.options, "optVideoLow")) {
+		// Only the chkVideo3d click itself falls back to Medium (CopySettingsToControls
+		// on open does not: resolution 6 opens on Low and stays).
+		if auto_medium
+			&& ((!d3 && checked(&mut self.options, "optVideoHigh"))
+				|| (d3 && checked(&mut self.options, "optVideoLow")))
+		{
 			self.click(F::Options, "optVideoMedium");
 		}
 		let pic = if checked(&mut self.options, "optVideoLow") {
@@ -1622,7 +1700,7 @@ impl Menu {
 		set_checked(&mut self.options, "optVideoLow", r == 0 || r == 6);
 		set_checked(&mut self.options, "optVideoMedium", r == 1 || r == 3);
 		set_checked(&mut self.options, "optVideoHigh", !(r == 0 || r == 6 || r == 1 || r == 3));
-		self.show_video();
+		self.show_video(false);
 		*self.slider("sldrMusic") = if self.edit.flags[SaveGame::MUSIC_ON] != 0 { self.edit.music_volume } else { 0 };
 		*self.slider("sldrSound") = if self.edit.flags[SaveGame::FX_ON] != 0 { self.edit.fx_volume } else { 0 };
 		*self.slider("sldrVoice") = self.edit.voices_volume;
@@ -1692,7 +1770,13 @@ impl Menu {
 		let f = if self.save.control_type == 0 { F::StartInfoKb } else { F::StartInfo };
 		const PICS: [&str; 4] = ["popstrt0.tga", "popstrt2.tga", "popstrt1.tga", "popstrt3.tga"];
 		if let Some(p) = self.res.image(PICS[(self.save.control_type & 3) as usize]) {
-			self.form(f).background = Some(p);
+			// CoolDialog sizes the form to its background graphic and centres it.
+			let form = self.form(f);
+			form.w = p.width;
+			form.h = p.height;
+			form.x = (800 - form.w) / 2;
+			form.y = (600 - form.h) / 2;
+			form.background = Some(p);
 		}
 		set_checked(self.form(f), "chkStartInfo", true);
 		const LABELS: [&str; 7] = [
@@ -1774,6 +1858,9 @@ impl Menu {
 			self.balloon.items.push((k, id));
 		}
 		if self.balloon.items.is_empty() {
+			// No agent items: she still speaks, then the first help topic shows.
+			self.voice.say("cmh", 7);
+			self.open_topic(1);
 			return;
 		}
 		self.balloon.title = self.agent_ini.get_or(&cls, "Caption", "Help");
@@ -1913,7 +2000,15 @@ impl Menu {
 				self.quick = q;
 				self.show_mode();
 			}
-			Act::Go(s) => self.screen = s,
+			Act::Go(s) => {
+				if s == Screen::Difficulty {
+					self.show_difficulty();
+				}
+				self.screen = s;
+			}
+			Act::ResultsNext => {
+				self.screen = self.pending_outcome.take().unwrap_or(Screen::Quick);
+			}
 			Act::ShowCurrent => self.show_current(),
 			Act::Difficulty(d) => {
 				self.difficulty = d;
@@ -1932,6 +2027,7 @@ impl Menu {
 			}
 			Act::StepTrack(d) => {
 				step(&mut self.track_ix, self.info.quick_tracks.len(), d);
+				self.cycle = 0;
 				self.show_track();
 			}
 			Act::StepChar(d) => {
@@ -1956,6 +2052,7 @@ impl Menu {
 			}
 			Act::CurrentNext => {
 				self.choose_tour_track();
+				self.cycle = 0;
 				self.show_tour_track();
 				self.screen = Screen::Track;
 			}
@@ -1963,10 +2060,12 @@ impl Menu {
 				if self.tour_ix > 0 {
 					self.tour_ix -= 1;
 				}
+				self.cycle = 0;
 				self.show_tour_track();
 			}
 			Act::NextTrack => {
 				self.tour_ix += 1;
+				self.cycle = 0;
 				self.show_tour_track();
 			}
 			Act::TrackNext => {
@@ -1977,6 +2076,7 @@ impl Menu {
 				self.screen = Screen::Garage;
 			}
 			Act::TrackScreen => {
+				self.cycle = 0;
 				self.show_tour_track();
 				self.screen = Screen::Track;
 			}
@@ -2059,7 +2159,8 @@ impl Menu {
 			Act::NewPlayerDone(ok) => self.newp_done(ok),
 			Act::SetControl(t) => self.set_control(t),
 			Act::Click(f, name) => self.click(f, &name),
-			Act::ShowVideo => self.show_video(),
+			Act::ShowVideo => self.show_video(false),
+			Act::Video3dToggle => self.show_video(true),
 			Act::OpenOptions => self.open_options(),
 			// The sliders let one hear the volume (wavIrritatingAsHell): music changes the
 			// playing menu music, sound its own effects peep, voices a voice-volume peep.
@@ -2318,7 +2419,7 @@ impl Menu {
 
 		self.load(F::Results, "TfrmResults", &[]);
 		self.results.background = self.res.image("quickres.bmp");
-		self.handle(F::Results, "btnNextClick", Act::Go(Screen::Quick));
+		self.handle(F::Results, "btnNextClick", Act::ResultsNext);
 		self.handle(F::Results, "btnCloseClick", Act::Go(Screen::Quit));
 
 		// The Tour (static.ini [TOURRACE]): a character, then its tracks one by one.
@@ -2462,9 +2563,10 @@ impl Menu {
 		// index into the original's mode table; low 0 or 6, medium 1 or 3, high 4 (3D: 3..9).
 		self.set_graphic(F::Options, "imgVideo3d", "opt_3dfx.tga");
 		self.set_graphic(F::Options, "imgSound", "opt_soun.bmp");
-		for h in ["optVideoLowClick", "optVideoMediumClick", "optVideoHighClick", "chkVideo3dClick"] {
+		for h in ["optVideoLowClick", "optVideoMediumClick", "optVideoHighClick"] {
 			self.handle(F::Options, h, Act::ShowVideo);
 		}
+		self.handle(F::Options, "chkVideo3dClick", Act::Video3dToggle);
 		self.handle(F::Main, "btnOptionsClick", Act::OpenOptions);
 		self.handle(F::Options, "sldrMusicChange", Act::SliderMusic);
 		self.handle(F::Options, "sldrSoundChange", Act::SliderSound);
@@ -2520,12 +2622,14 @@ impl Menu {
 
 		self.handle(F::Qr, "btnNextClick", Act::RaceWithInfo(Screen::Race));
 		self.handle(F::Garage, "btnNextClick", Act::RaceWithInfo(Screen::TourRace));
+		// CloseDlg on every GameMenu screen but the Main screen, whose close quits
+		// directly (BaseForm.CloseDlg; MainScreen's is plain Quit).
 		for f in [
-			F::Main,
 			F::Diff,
 			F::Qr,
 			F::Results,
 			F::Character,
+			F::Current,
 			F::Track,
 			F::Garage,
 			F::Qualify,
@@ -2744,9 +2848,12 @@ impl Menu {
 				}
 			}
 			if self.screen == Screen::Track && sys_ticks() >= self.next_cycle {
+				// tmrSound disables itself after the one voice; the cycler only
+				// swaps preview pictures (and must not restart the voice timer).
 				self.next_cycle = sys_ticks().wrapping_add(2000);
 				self.cycle = (self.cycle + 1) % 6;
-				self.show_tour_track();
+				let t = self.tour_tr();
+				self.set_graphic(F::Track, "imgTrack1", &(numbered("ttc", t, "") + &numbered("_", self.cycle, ".tga")));
 			}
 			if self.screen == Screen::TourRace {
 				let t = self.tour_tr();
@@ -2777,6 +2884,8 @@ impl Menu {
 						110,
 					);
 				}
+				ro.opponents = !tr.chase;
+				self.just_qualified = false;
 				Mixer::get().stop(self.voice.voice);
 				self.stop_music();
 				let mut r = RaceResult::default();
@@ -2827,6 +2936,27 @@ impl Menu {
 				};
 				ro.difficulty = self.difficulty;
 				self.player_race(&mut ro);
+				// WriteQRStuffToIni: full upgrades; WriteGeneralStuffToIni: the
+				// track's laps, opponents off in chases, the chase clock.
+				ro.motor = 1;
+				ro.tyres = 1;
+				ro.abs = 1;
+				ro.gearbox = 1;
+				let qt = if self.info.quick_tracks.is_empty() {
+					0
+				} else {
+					self.info.quick_tracks[self.track_ix % self.info.quick_tracks.len()]
+				};
+				let qtr = self.info.track(qt).clone();
+				ro.laps = qtr.laps;
+				ro.opponents = !qtr.chase;
+				if qtr.chase {
+					ro.checkpoint_speed = self.static_ini.get_int(
+						"CHECKPOINTTIME",
+						&format!("Difficulty{}", clamp(self.difficulty, 0, 2)),
+						110,
+					);
+				}
 				if !self.info.quick_tracks.is_empty() {
 					if let Some((ms, _)) = self.record(self.info.quick_tracks[self.track_ix]) {
 						ro.record_lap = ms as f32 / 1000.0;
@@ -2841,15 +2971,19 @@ impl Menu {
 					self.screen = Screen::Quick;
 					continue;
 				}
+				if !self.info.quick_tracks.is_empty() {
+					let last = self.last.clone();
+					self.check_record(qt, &last);
+				}
+				// FlowQR: Results only for a finished non-chase race.
+				if !self.last.finished || qtr.chase {
+					self.screen = Screen::Quick;
+					continue;
+				}
 				// Drop the rows of an earlier results screen.
 				self.results.controls.retain(|c| !c.name.starts_with("row"));
 				self.show_results();
 				self.screen = Screen::Results;
-				if !self.info.quick_tracks.is_empty() {
-					let t = self.info.quick_tracks[self.track_ix % self.info.quick_tracks.len()];
-					let last = self.last.clone();
-					self.check_record(t, &last);
-				}
 				continue;
 			}
 			self.draw_screen(f, false, true);
@@ -2965,7 +3099,7 @@ pub fn menu_main(data_dir: &str, rcs: &Rc<NamedArchive>, screenshot: &str, save_
 		doublekeys: Form::default(),
 		highscore: Form::default(),
 		internet: Form::default(),
-		quick: true,
+		quick: false,
 		screen: Screen::Main,
 		voice: MenuSound { rcs: Some(menu_rcs), dir: menu_dir, ..Default::default() },
 		dialogs: Vec::new(),
@@ -2989,6 +3123,7 @@ pub fn menu_main(data_dir: &str, rcs: &Rc<NamedArchive>, screenshot: &str, save_
 		tuneup: 0,
 		intro_leave: -1.0,
 		tour_done: false,
+		pending_outcome: None,
 		later: Later { prefix: String::new(), n: 0, on: Screen::Main, r#in: -1.0 },
 		final_sample: 3,
 		final_next: 0.0,
