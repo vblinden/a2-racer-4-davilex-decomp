@@ -1343,8 +1343,9 @@ impl Menu {
 			self.tour_done = self.cr().next_track as usize >= self.info.tour_tracks.len();
 			self.unlock_due = self.unlock_due || (self.tour_done && tr.chase);
 		}
+		let mut bonus = 0;
 		if r.finished && place == 1 && !tr.chase {
-			let bonus = self.static_ini.get_int("GAMEVALUES", "FirstPlaceBonus", 2500);
+			bonus = self.static_ini.get_int("GAMEVALUES", "FirstPlaceBonus", 2500);
 			self.cr().money += bonus;
 		}
 		self.save.tour_track = self.tour_ix as i32;
@@ -1364,7 +1365,9 @@ impl Menu {
 			self.set_graphic(F::Win, "imgItem", &numbered("win_ch", ch, ".tga"));
 			caption(&mut self.win, "lblTextBlock", &tr.win);
 			if let Some(c) = self.win.get("lblBonus") {
-				c.visible = false; // the prize money: not kept yet
+				let fmt = self.menu_ini.get_or("MENUSTRINGS", "10", "Winnaarsbonus :  %d Euro");
+				c.caption = format_ints(&fmt, &[bonus]);
+				c.visible = true;
 			}
 			self.voice.say("CDW", ch);
 			self.say_later("CDW07_", t, Screen::Win);
@@ -2972,4 +2975,15 @@ pub fn menu_main(data_dir: &str, rcs: &Rc<NamedArchive>, screenshot: &str, save_
 		topic: HelpTopic::default(),
 	};
 	m.run(screenshot)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn formats_the_first_place_bonus() {
+		let fmt = "Winnaarsbonus :  %d Euro";
+		assert_eq!(format_ints(fmt, &[2500]), "Winnaarsbonus :  2500 Euro");
+	}
 }
