@@ -2120,7 +2120,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			racers[i].car.place(&world, &track, grid_chunk, if slot % 2 != 0 { 22.0 } else { -22.0 });
 		}
 		let chunk = racers[i].car.chunk;
-		racers[i].rules.begin(n, start_line, track.find_trigger(14), laps, chunk);
+		racers[i].rules.begin(n, start_line, track.find_trigger(14), track.find_trigger(15), laps, chunk);
 		let safe = Safe { pos: racers[i].car.pos, yaw: racers[i].car.yaw, time: 0.0 };
 		racers[i].safe.push(safe);
 	}

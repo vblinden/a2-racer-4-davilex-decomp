@@ -38,6 +38,10 @@ pub struct RaceRules {
 	/// time since finishing
 	pub finished_at: f32,
 
+	/// The FinishValid trigger chunk (15), if the stage has one.
+	valid: i32,
+	/// Crossed it since the last counted lap (a lap only counts armed).
+	armed: bool,
 	last_chunk: i32,
 }
 
@@ -57,6 +61,8 @@ impl Default for RaceRules {
 			lap_start: 0.0,
 			lap_times: Vec::new(),
 			finished_at: 0.0,
+			valid: -1,
+			armed: false,
 			last_chunk: 0,
 		}
 	}
@@ -70,9 +76,19 @@ impl RaceRules {
 	pub const TIME_UP: Phase = Phase::TIME_UP;
 	pub const TOTAL_LOSS: Phase = Phase::TOTAL_LOSS;
 
-	pub fn begin(&mut self, chunk_count: i32, start_chunk: i32, finish_chunk: i32, lap_count: i32, car_chunk: i32) {
+	pub fn begin(
+		&mut self,
+		chunk_count: i32,
+		start_chunk: i32,
+		finish_chunk: i32,
+		valid_chunk: i32,
+		lap_count: i32,
+		car_chunk: i32,
+	) {
 		self.chunks = chunk_count.max(1);
 		self.start = start_chunk;
+		self.valid = valid_chunk;
+		self.armed = false;
 		self.finish = if finish_chunk < 0 { start_chunk } else { finish_chunk };
 		self.circuit = self.finish == self.start;
 		self.laps = if self.circuit { lap_count.max(1) } else { 1 };
@@ -99,6 +115,10 @@ impl RaceRules {
 		}
 		self.last_chunk = car_chunk;
 		self.progress += d as f32;
+		// Crossing FinishValid (15) arms the next lap count (ai_new.cpp FUN_00412270).
+		if self.valid >= 0 && car_chunk == self.valid {
+			self.armed = true;
+		}
 		match self.phase {
 			Phase::COUNTDOWN => {
 				self.countdown -= dt;
@@ -109,8 +129,12 @@ impl RaceRules {
 			}
 			Phase::RACING => {
 				self.time += dt;
-				// A lap ends on crossing the start line again.
-				while self.circuit && self.progress >= (self.lap * chunks) as f32 && self.phase == Phase::RACING {
+				// A lap ends on crossing the start line again, armed by trigger 15.
+				while self.circuit
+					&& self.armed && self.progress >= (self.lap * chunks) as f32
+					&& self.phase == Phase::RACING
+				{
+					self.armed = false;
 					self.lap_times.push(self.time - self.lap_start);
 					self.lap_start = self.time;
 					if self.lap >= self.laps {
@@ -147,7 +171,7 @@ mod tests {
 	#[test]
 	fn two_laps_of_a_circuit() {
 		let mut r = RaceRules::default();
-		r.begin(100, 10, -1, 2, 8);
+		r.begin(100, 10, -1, 11, 2, 8);
 		assert!(r.circuit);
 		assert_eq!(r.progress, -2.0);
 		assert_eq!(r.distance(), 200);
@@ -166,7 +190,7 @@ mod tests {
 	#[test]
 	fn point_to_point_runs_once() {
 		let mut r = RaceRules::default();
-		r.begin(100, 90, 20, 3, 90);
+		r.begin(100, 90, 20, -1, 3, 90);
 		assert!(!r.circuit);
 		assert_eq!(r.laps, 1);
 		assert_eq!(r.distance(), 30);
