@@ -347,7 +347,7 @@ fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, ti
 			let mut side = -1;
 			while side <= 1 {
 				glPushMatrix();
-				glTranslatef(side as f32 * wp[axle][0], wp[axle][1] + 3.5, wp[axle][2]);
+				glTranslatef(side as f32 * wp[axle][0], wp[axle][1] + car.spec.wheel_radius, wp[axle][2]);
 				if axle == 0 {
 					gl_rotate(pose.steer * 180.0 / PI, 0.0, 1.0, 0.0);
 				}
@@ -1340,14 +1340,17 @@ fn collide(a: &mut Car, b: &mut Car) -> f32 {
 			let d = d2.sqrt();
 			let nx = dx / d;
 			let nz = dz / d;
-			let push = (r - d) / 2.0;
-			a.pos[0] -= nx * push;
-			a.pos[2] -= nz * push;
-			b.pos[0] += nx * push;
-			b.pos[2] += nz * push;
+			// Positional correction shared by inverse mass; restitution 0.05.
+			let push = r - d;
+			let ma = a.spec.mass;
+			let mb = b.spec.mass;
+			a.pos[0] -= nx * push * (mb / (ma + mb));
+			a.pos[2] -= nz * push * (mb / (ma + mb));
+			b.pos[0] += nx * push * (ma / (ma + mb));
+			b.pos[2] += nz * push * (ma / (ma + mb));
 			let rel = (b.vel[0] - a.vel[0]) * nx + (b.vel[2] - a.vel[2]) * nz;
 			if rel < 0.0 {
-				let j = -(1.0 + 0.3) * rel / (1.0 / a.spec.mass + 1.0 / b.spec.mass);
+				let j = -(1.0 + 0.05) * rel / (1.0 / a.spec.mass + 1.0 / b.spec.mass);
 				a.vel[0] -= j / a.spec.mass * nx;
 				a.vel[2] -= j / a.spec.mass * nz;
 				b.vel[0] += j / b.spec.mass * nx;
@@ -1728,6 +1731,23 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			catch_up_far_chunks = inn.get_int("GENERAL", "CatchUpFarChunk", 40);
 		}
 	}
+	// intel.ini [RACER PENALTIES]: AI racers' top speed and max RPM are scaled by
+	// league (Car_main.cpp).
+	let (mut speed_penalty, mut rpm_penalty) = ([90.0f32, 120.0, 200.0], [115.0f32, 80.0, 50.0]);
+	{
+		let mut inn = IniFile::default();
+		let ip = find_file_ci(data_dir, "intel.ini");
+		if !ip.is_empty() && inn.load(&ip) {
+			let keys = ["Easy", "Normal", "Hard"];
+			for i in 0..3 {
+				speed_penalty[i] =
+					inn.get_int("RACER PENALTIES", &format!("MaxSpeedPenalty{}", keys[i]), speed_penalty[i] as i32)
+						as f32;
+				rpm_penalty[i] =
+					inn.get_int("RACER PENALTIES", &format!("MaxRPMPenalty{}", keys[i]), rpm_penalty[i] as i32) as f32;
+			}
+		}
+	}
 	// opponent.ini [Level <league>] DISTANCE01..: the league-2 catch-up's
 	// per-position maximum gaps between consecutive racers.
 	let mut distances: Vec<i32> = Vec::new();
@@ -1790,6 +1810,11 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			let b =
 				split_fields(&opp.get(&format!("Racer {} Level {}", entry, difficulty), &opt.stage.to_string()), ',');
 			rc.ai.corner = if player { 1.0 / 19.0 } else { corner_coeff(if b.len() > 1 { &b[1] } else { "NORMAL" }) };
+			if !player {
+				let li = opt.league.clamp(0, 2) as usize;
+				rc.car.spec.top_speed *= speed_penalty[li] / 100.0;
+				rc.car.spec.max_rpm *= rpm_penalty[li] / 100.0;
+			}
 			rc.irritating = !b.is_empty() && b[0] == "IRRITATING";
 			racers.push(rc);
 		}
@@ -2326,6 +2351,8 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 	let mut turbo_on = false;
 	let mut turbo_voice = 0;
 	let mut turbo_tick = 0.0f32;
+	// The player's smoothed steer action (attack=decay=2/s in the original).
+	let mut steer_smooth = 0.0f32;
 	let mut freeze_left = 0.0f32;
 	let mut fast_left = 0.0f32;
 	let mut fov = 60.0f32;
@@ -2514,15 +2541,19 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			..Default::default()
 		};
 		let mut horn_now = keyispressed(keys.horn);
-		// A joystick, joypad or wheel as well (input.cpp): the stick's travel to the power
-		// of SENSITIVITY (more: livelier near the middle), a dead zone in the middle.
+		// A joystick or joypad takes the same linear path as the keyboard (no
+		// dead zone or curve); a wheel is scaled by its sensitivity divisor
+		// (((100-sens)+25)*0.04). The steer action is smoothed at 2/s (input.cpp).
 		pad_turbo = false;
 		if opt.device != 0 {
 			let pad = sys_pad();
 			if pad.present {
 				let sens = (if opt.sensitivity >= 0 { opt.sensitivity } else { keys.sensitivity }).clamp(0, 100) as f32;
-				let sx = if pad.steer.abs() < 0.08 { 0.0 } else { pad.steer };
-				let shaped = (if sx < 0.0 { -1.0 } else { 1.0 }) * sx.abs().powf(2.0 - 1.5 * sens / 100.0);
+				let shaped = if opt.device == 3 {
+					(pad.steer / (((100.0 - sens) + 25.0) * 0.04)).clamp(-1.0, 1.0)
+				} else {
+					pad.steer.clamp(-1.0, 1.0)
+				};
 				if shaped.abs() > player_in.steer.abs() {
 					player_in.steer = shaped;
 				}
@@ -2532,6 +2563,8 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				player_in.handbrake = player_in.handbrake || pad.button[1];
 				horn_now = horn_now || pad.button[2];
 			}
+			steer_smooth += (player_in.steer - steer_smooth).clamp(-2.0 * frame_dt, 2.0 * frame_dt);
+			player_in.steer = steer_smooth;
 		}
 		let phase0 = racers[0].rules.phase;
 		// The horn (TOETER) while the key is held.
@@ -2585,8 +2618,10 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			// Refresh the keyboard input per step (not just per frame): at a low frame
 			// rate a frame's worth of steps would otherwise all drive on stale keys.
 			if !autopilot && opt.device == 0 {
-				player_in.steer = (if keyispressed(keys.right) { 1.0 } else { 0.0 })
+				let target = (if keyispressed(keys.right) { 1.0 } else { 0.0 })
 					- (if keyispressed(keys.left) { 1.0 } else { 0.0 });
+				steer_smooth += (target - steer_smooth).clamp(-2.0 * STEP, 2.0 * STEP);
+				player_in.steer = steer_smooth;
 				player_in.throttle = if keyispressed(keys.up) { 1.0 } else { 0.0 };
 				player_in.brake = if keyispressed(keys.down) { 1.0 } else { 0.0 };
 				player_in.handbrake = keyispressed(keys.handbrake);
@@ -2911,8 +2946,10 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				}
 				let (right, up, fwd) = rc.car.axes();
 				let lx = (random(&mut rnd) % 10) as f32 - 5.0;
-				let lz =
-					if rc.damage_model.smoke_front { rc.car.spec.wheel_front[2] } else { rc.car.spec.wheel_rear[2] };
+				// At the body's front or back end (half its mesh length).
+				let half_len =
+					rc.model.body.as_ref().map_or(rc.car.spec.wheel_front[2].abs(), |b| (b.max[2] - b.min[2]) / 2.0);
+				let lz = if rc.damage_model.smoke_front { half_len } else { -half_len };
 				let mut p = [0.0f32; 3];
 				let v = [rc.car.vel[0], 0.0, rc.car.vel[2]];
 				for a in 0..3 {
@@ -2946,14 +2983,15 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			if tyre_clock >= 0.1 {
 				tyre_clock = 0.0;
 			}
-			// plr_car.cpp SLIP: the tyres squealing, louder the harder they slide (on the
-			// road, not the grass).
-			let slip = level > 3 && !car.on_grass && racers[0].rules.phase == RaceRules::RACING;
+			// plr_car.cpp SLIP: the tyres squealing from level 1, volume
+			// min(level*5+60, 100)%, pitch rising with the level.
+			let slip = level >= 1 && !car.on_grass && racers[0].rules.phase == RaceRules::RACING;
 			if slip && slip_voice == 0 {
 				slip_voice = sound.r#loop("SLIP");
 			}
 			if slip_voice != 0 {
-				sound.set(slip_voice, if slip { 1.0f32.min((level - 3) as f32 / 5.0) } else { 0.0 });
+				let vol = if slip { ((level * 5 + 60).min(100) as f32) / 100.0 } else { 0.0 };
+				sound.set_pitch(slip_voice, vol, 1.0 + (level * 4 - 4) as f32 / 100.0);
 			}
 			if !slip && slip_voice != 0 {
 				sound.stop_voice(slip_voice);

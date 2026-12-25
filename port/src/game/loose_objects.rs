@@ -765,8 +765,8 @@ mod tests {
 			s.dynamics,
 			b(s.mass),
 			b(s.top_speed),
-			b(s.grip),
-			b(s.grip_shape),
+			b(s.brake_front),
+			b(s.brake_rear),
 			b(s.wheel_front[2]),
 			s.gear_count
 		)
@@ -898,7 +898,8 @@ mod tests {
 	}
 
 	/// The traces' FNV-1a hashes (updated for the stronger engine tune: 7.5 m/s^2 plain,
-	/// 12.5 turbo; and for ground contact along the ground normal instead of the y axis).
+	/// 12.5 turbo; for ground contact along the ground normal instead of the y axis; and
+	/// for the VDYNS-based drive/brake/grip/shift constants).
 	/// A2_XCHECK_DIR: where to write the traces, to compare them line by line.
 	#[test]
 	fn drives_and_knocks_on_stage_0() {
@@ -906,7 +907,7 @@ mod tests {
 			return;
 		}
 		for (loose_mode, file, hash) in
-			[(false, "car_rust.txt", 0xb9c514ba9ca5b89fu64), (true, "loose_rust.txt", 0x23925cc9712cfcd9)]
+			[(false, "car_rust.txt", 0xc3abfbb8884669dau64), (true, "loose_rust.txt", 0xff5c9d56d303e08d)]
 		{
 			let t = trace(loose_mode);
 			if let Ok(dir) = std::env::var("A2_XCHECK_DIR") {

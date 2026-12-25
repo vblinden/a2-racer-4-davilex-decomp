@@ -38,11 +38,21 @@ pub struct CarSpec {
 	pub mass: f32,
 	/// km/h
 	pub top_speed: f32,
-	pub grip: f32,
-	pub grip_shape: f32,
-	/// The garage's ABS: the port's own stand-in, stronger brakes (the original's ABS is
-	/// Ipion's business).
-	pub brake_force: f32,
+	/// Tyre Magic-Formula coefficients front/rear (A, B, C, D from VDYNS.DAT).
+	pub tyre_f: [f32; 4],
+	pub tyre_r: [f32; 4],
+	/// Brake powers front/rear by ABS level (VDYNS 0x1c/0x30).
+	pub brake_front: f32,
+	pub brake_rear: f32,
+	/// Handbrake power (VDYNS 0x44).
+	pub handbrake_power: f32,
+	/// Engine HP and rev limits by motor level (VDYNS 0x5c/0x70/0x84), axle ratio (0xc0).
+	pub hp: f32,
+	pub max_rpm: f32,
+	pub min_rpm: f32,
+	pub axle_ratio: f32,
+	/// Wheel radius in dm (VDYNS 0x264: 4, or 6 for the heavy types).
+	pub wheel_radius: f32,
 	pub gears: [f32; 6],
 	pub gear_count: i32,
 }
@@ -63,9 +73,16 @@ impl Default for CarSpec {
 			light_rear: [6.0, 8.0, -20.0],
 			mass: 600.0,
 			top_speed: 100.0,
-			grip: 0.7,
-			grip_shape: 3.8,
-			brake_force: 1.0,
+			tyre_f: [45.0, 0.0, 0.0, 1.0],
+			tyre_r: [45.0, 0.0, 0.0, 6.0],
+			brake_front: 0.5,
+			brake_rear: 1.5,
+			handbrake_power: 10.5,
+			hp: 100.0,
+			max_rpm: 4500.0,
+			min_rpm: 1500.0,
+			axle_ratio: 3.8,
+			wheel_radius: 4.0,
 			gears: [2.8, 2.2, 1.3, 1.0, 0.8, 0.0],
 			gear_count: 5,
 		}
@@ -222,14 +239,24 @@ impl CarSpec {
 		if d.len() < 616usize.wrapping_mul(self.dynamics.wrapping_add(1) as usize) {
 			return "cannot read VDYNS.DAT".to_string();
 		}
-		let motor = motor.clamp(0, 4);
-		let gearbox = gearbox.clamp(0, 4);
-		let tyres = tyres.clamp(0, 4);
-		self.brake_force = if abs > 0 { 1.25 } else { 1.0 };
+		let motor = motor.clamp(0, 1);
+		let gearbox = gearbox.clamp(0, 1);
+		let tyres = tyres.clamp(0, 1);
+		let brake = abs.clamp(0, 1);
 		self.mass = vdyns(&d, self.dynamics, 0x00);
 		self.top_speed = vdyns(&d, self.dynamics, 0x98 + 4 * motor);
-		self.grip = vdyns(&d, self.dynamics, 0xac + 4 * tyres);
-		self.grip_shape = vdyns(&d, self.dynamics, 0xc0 + 4 * tyres);
+		self.hp = vdyns(&d, self.dynamics, 0x5c + 4 * motor);
+		self.max_rpm = vdyns(&d, self.dynamics, 0x70 + 4 * motor);
+		self.min_rpm = vdyns(&d, self.dynamics, 0x84 + 4 * motor);
+		self.axle_ratio = vdyns(&d, self.dynamics, 0xc0 + 4 * motor);
+		self.brake_front = vdyns(&d, self.dynamics, 0x1c + 4 * brake);
+		self.brake_rear = vdyns(&d, self.dynamics, 0x30 + 4 * brake);
+		self.handbrake_power = vdyns(&d, self.dynamics, 0x44);
+		self.wheel_radius = vdyns(&d, self.dynamics, 0x264);
+		for k in 0..4 {
+			self.tyre_f[k] = vdyns(&d, self.dynamics, 0x14c + 4 * tyres + 0x14 * k as i32);
+			self.tyre_r[k] = vdyns(&d, self.dynamics, 0x19c + 4 * tyres + 0x14 * k as i32);
+		}
 		self.gear_count = 0;
 		for g in 0..6 {
 			self.gears[g] = vdyns(&d, self.dynamics, 0xd4 + gearbox * 0x18 + 4 * g as i32);
@@ -243,8 +270,29 @@ impl CarSpec {
 		if self.top_speed <= 0.0 {
 			self.top_speed = 100.0;
 		}
-		if self.grip <= 0.0 {
-			self.grip = 0.7;
+		if self.hp <= 0.0 {
+			self.hp = 100.0;
+		}
+		if self.max_rpm <= 0.0 {
+			self.max_rpm = 4500.0;
+		}
+		if self.min_rpm <= 0.0 {
+			self.min_rpm = 1500.0;
+		}
+		if self.axle_ratio <= 0.0 {
+			self.axle_ratio = 3.8;
+		}
+		if self.wheel_radius <= 0.0 {
+			self.wheel_radius = 4.0;
+		}
+		if self.brake_front <= 0.0 {
+			self.brake_front = 0.5;
+		}
+		if self.brake_rear <= 0.0 {
+			self.brake_rear = 1.5;
+		}
+		if self.handbrake_power <= 0.0 {
+			self.handbrake_power = 10.5;
 		}
 		if self.gear_count == 0 {
 			self.gears[0] = 1.0;
@@ -344,11 +392,13 @@ impl Car {
 		let m = self.spec.mass;
 		let a = self.spec.wheel_front[2].abs() / UNITS;
 		let b = self.spec.wheel_rear[2].abs() / UNITS;
-		let inertia = m * (a * a + b * b) * 0.5;
-		// The turbo (FUN_00428c70): full throttle and a push forward. The original pushes
-		// 12.5 + 0.625 v m/s^2 through Ipion, against Ipion's resistances; the port's car has
-		// simpler ones, so its turbo is a stand-in: a stronger engine with a higher top.
-		let v_top = self.spec.top_speed / 3.6 * (if inp.turbo { 1.4 } else { 1.0 });
+		// Rectangular-plate inertia m(w^2+l^2)/12 over the car's footprint.
+		let wheelbase = a + b;
+		let width = 2.0 * max(self.spec.wheel_front[0], self.spec.wheel_rear[0]) / UNITS;
+		let inertia = m * (width * width + wheelbase * wheelbase) / 12.0;
+		// The turbo (FUN_00428c70): full throttle and an extra push while under
+		// 240 km/h; no raised top speed.
+		let v_top = self.spec.top_speed / 3.6;
 		// forward
 		let mut fx = self.yaw.sin();
 		let mut fz = self.yaw.cos();
@@ -361,51 +411,67 @@ impl Car {
 		let mut vl = self.vel[0] * rx + self.vel[2] * rz;
 		let speed = (vf * vf + vl * vl).sqrt();
 
-		// Steering: less lock at speed, and the wheels turn at a finite rate.
-		let lock = 35.0f32 * 3.14159265 / 180.0 / (1.0 + speed / 18.0);
-		let target = inp.steer * lock;
-		let rate = 3.0 * dt;
-		self.steer += clamp(target - self.steer, -rate, rate);
-
-		let grip = if self.on_grass { self.spec.grip * 1.1 } else { self.spec.grip * 1.3 };
+		// Steering: the wheel angle follows the input at once (the original smooths
+		// the input actions, not the wheels); lock eases from the VDYNS maxSteer
+		// 35 degrees to maxSpeedSteer 30 degrees at top speed.
+		let lock = (35.0 - 5.0 * clamp(speed / v_top.max(0.1), 0.0, 1.0)) * 3.14159265 / 180.0;
+		self.steer = inp.steer * lock;
 		let load = m * GRAVITY;
 		let mut fl = 0.0f32;
 		let mut rl = 0.0f32;
 		let mut drive = 0.0f32;
 		if !self.airborne {
-			// Tyre side forces from the slip angles, saturating.
+			// Tyre side forces: the Magic-Formula coefficient
+			// |A*0.1*slip + B*0.1*sin(C*slip)|*0.1*D + 0.8 (capped at 2.0 with the
+			// handbrake on), saturated in slip; grass grips less (per-wheel material
+			// in the original, one factor here).
 			let vfa = max(vf.abs(), 1.0);
 			let slip_f = (vl + a * self.yaw_rate).atan2(vfa) - self.steer * (if vf >= 0.0 { 1.0 } else { -1.0 });
 			let slip_r = (vl - b * self.yaw_rate).atan2(vfa);
-			let shape = self.spec.grip_shape;
-			fl = -grip * load * (b / (a + b)) * (shape * slip_f).tanh();
-			rl = -grip * load * (a / (a + b)) * (shape * slip_r).tanh();
-			if inp.brake > 0.5 && inp.throttle > 0.5 {
-				// handbrake-like slide
-				rl *= 0.5;
-			}
-			// The handbrake: the rear wheels locked slide sideways and drag the car to a stop.
+			let ground = if self.on_grass { 0.85 } else { 1.0 };
+			let coeff = |t: &[f32; 4], slip: f32| {
+				let c = (t[0] * 0.1 * slip + t[1] * 0.1 * (t[2] * slip).sin()).abs() * 0.1 * t[3] + 0.8;
+				(if inp.handbrake { c.min(2.0) } else { c }) * ground
+			};
+			fl = -coeff(&self.spec.tyre_f, slip_f) * load * (b / (a + b)) * (3.0 * slip_f).tanh();
+			rl = -coeff(&self.spec.tyre_r, slip_r) * load * (a / (a + b)) * (3.0 * slip_r).tanh();
+			// The handbrake locks the rear wheels: their grip falls (load x0.6 in the
+			// original) and they drag.
 			if inp.handbrake {
-				rl *= 0.3;
+				rl *= 0.6;
 			}
 
-			// Engine: full pull at low speed, none at the top speed. Brake, then reverse.
-			// (4.5 m/s^2 plain / 9 turbo felt sluggish next to the original's Ipion car,
-			// whose turbo push alone is 12.5 + 0.625 v m/s^2.)
+			// Engine: force proportional to gear ratio, HP and axle ratio over maxRPM
+			// (constant within a gear in the original; the taper stands in for its
+			// drag, bringing the car to its top speed). Brake, then reverse: the
+			// brake key at a standstill is reverse, with no cap in the original —
+			// tapered here by the port's simpler resistances.
 			let throttle = if inp.turbo { 1.0 } else { inp.throttle };
 			if throttle > 0.0 {
 				let frac = clamp(vf / v_top, 0.0, 1.0);
-				drive += throttle * m * (if inp.turbo { 12.5 } else { 7.5 }) * (1.0 - frac * frac);
+				let gear = self.gear.clamp(1, self.spec.gear_count.max(1)) as usize;
+				let ratio = self.spec.gears[gear - 1] / self.spec.gears[0].max(0.1);
+				let mut accel = 7.5
+					* ratio * (self.spec.hp / 100.0)
+					* (4500.0 / self.spec.max_rpm)
+					* (self.spec.axle_ratio / 3.8)
+					* (1.0 - frac * frac);
+				if inp.turbo && speed * 3.6 < 240.0 {
+					accel += 12.5 * (1.0 - frac * frac);
+				}
+				drive += throttle * m * accel;
 			}
+			let brake_accel = (self.spec.brake_front + self.spec.brake_rear) * 4.5;
 			if inp.brake > 0.0 {
-				if vf > 0.5 {
-					drive -= inp.brake * m * 9.0 * self.spec.brake_force;
-				} else if vf > -25.0 / 3.6 && inp.brake > 0.5 {
-					drive -= inp.brake * m * 3.0;
+				if vf > 0.0 {
+					drive -= inp.brake * m * brake_accel;
+				} else {
+					let taper = (1.0 - vf.abs() / 25.0).clamp(0.0, 1.0);
+					drive -= inp.brake * m * brake_accel * taper;
 				}
 			}
 			if inp.handbrake {
-				drive -= clamp(vf * 4.0, -1.0, 1.0) * m * 4.0;
+				drive -= clamp(vf * 4.0, -1.0, 1.0) * m * 0.38 * self.spec.handbrake_power;
 			}
 			// Rolling resistance (more off the road) and air drag.
 			let roll = (if self.on_grass { 1.2 } else { 0.15 }) * m;
@@ -466,14 +532,9 @@ impl Car {
 					let into = self.vel[0] * n[0] + self.vel[2] * n[1];
 					self.wall_hit = max(self.wall_hit, -into);
 					if into < 0.0 {
-						// Lose the speed into the wall; a real hit costs some along it too.
-						self.vel[0] -= n[0] * into * 1.3;
-						self.vel[2] -= n[1] * into * 1.3;
-						if into < -2.0 {
-							self.vel[0] *= 0.85;
-							self.vel[2] *= 0.85;
-							self.yaw_rate *= 0.5;
-						}
+						// The original's restitution is 0.05.
+						self.vel[0] -= n[0] * into * 1.05;
+						self.vel[2] -= n[1] * into * 1.05;
 					}
 				}
 			}
@@ -562,18 +623,23 @@ impl Car {
 			self.up[k] += (target_up[k] / l - self.up[k]) * min(1.0, dt * 12.0);
 		}
 
-		// Wheels and the gearbox (for the sound and the dashboard later).
-		self.wheel_spin += vf * UNITS * dt / 3.5;
-		// The top gear reaches 6500 rpm at the top speed; shift up at 6000, down at 3000.
+		// Wheels and the gearbox (for the sound and the dashboard later). Shift
+		// while over maxRPM / under minRPM from VDYNS.DAT (PhysicalWorld.c), the
+		// rpm scaled from the top gear at the top speed.
+		self.wheel_spin += vf * UNITS * dt / self.spec.wheel_radius;
 		let gears = self.spec.gears;
-		let gear_count = self.spec.gear_count;
-		let rpm_in = |g: i32| vf.abs() / v_top * 6500.0 * gears[(g - 1) as usize] / gears[(gear_count - 1) as usize];
-		if self.gear < gear_count && rpm_in(self.gear) > 6000.0 {
+		let gear_count = self.spec.gear_count.max(1);
+		let max_rpm = self.spec.max_rpm;
+		let rpm_in = |g: i32| {
+			vf.abs() / v_top.max(0.1) * max_rpm * gears[(g - 1) as usize] / gears[(gear_count - 1) as usize].max(0.1)
+		};
+		while self.gear < gear_count && rpm_in(self.gear) > max_rpm {
 			self.gear += 1;
-		} else if self.gear > 1 && rpm_in(self.gear) < 3000.0 {
+		}
+		while self.gear > 1 && rpm_in(self.gear) < self.spec.min_rpm {
 			self.gear -= 1;
 		}
-		self.rpm = clamp(rpm_in(self.gear), 900.0, 7000.0);
+		self.rpm = clamp(rpm_in(self.gear.max(1)), 0.0, max_rpm * 1.5);
 	}
 }
 
