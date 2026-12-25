@@ -1531,6 +1531,11 @@ fn break_sound(sound: &mut RaceSound, rnd: &mut u32) {
 	sound.effect(NAMES[(random(rnd) % 4) as usize], 1.0);
 }
 
+/// A positioned sound's pan: the source's offset along the player's right.
+fn pan_of(dx: f32, dz: f32, d: f32, yaw: f32) -> f32 {
+	if d > 1.0 { ((dx * yaw.cos() - dz * yaw.sin()) / d).clamp(-1.0, 1.0) } else { 0.0 }
+}
+
 fn position_of(racers: &[Racer], who: usize, track: &Track) -> i32 {
 	let me = &racers[who];
 	let mut p = 1;
@@ -2785,6 +2790,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		// sample, e.g. HOOG4): the four nearest within 600, pitched by their speed.
 		{
 			let car_pos = racers[0].car.pos;
+			let car_yaw = racers[0].car.yaw;
 			let mut nearest: Vec<(f32, usize)> = Vec::new();
 			for (ri, rc) in racers.iter().enumerate() {
 				if rc.player || rc.hidden || rc.car.spec.sound.is_empty() {
@@ -2805,11 +2811,12 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					if rc.engine_voice == 0 {
 						rc.engine_voice = sound.r#loop(&rc.car.spec.sound);
 					}
-					let d = ((rc.car.pos[0] - car_pos[0]) * (rc.car.pos[0] - car_pos[0])
-						+ (rc.car.pos[2] - car_pos[2]) * (rc.car.pos[2] - car_pos[2]))
-						.sqrt();
+					let dx = rc.car.pos[0] - car_pos[0];
+					let dz = rc.car.pos[2] - car_pos[2];
+					let d = (dx * dx + dz * dz).sqrt();
 					let pitch = 0.6 + rc.car.speed_kmh().min(200.0) / 200.0 * 0.9;
-					sound.set_pitch(rc.engine_voice, (1.0 - d / 600.0) * 0.5, pitch);
+					let vol = sound.falloff(&rc.car.spec.sound, d, 600.0) * 0.5;
+					sound.set_panned(rc.engine_voice, vol, pitch, pan_of(dx, dz, d, car_yaw));
 				} else if rc.engine_voice != 0 {
 					sound.stop_voice(rc.engine_voice);
 					rc.engine_voice = 0;
@@ -3087,7 +3094,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					if v.voice == 0 {
 						v.voice = sound.r#loop(s);
 					}
-					sound.set(v.voice, (1.0 - d / 2000.0).clamp(0.0, 1.0));
+					sound.set_panned(v.voice, sound.falloff(s, d, 2000.0), 1.0, pan_of(dx, dz, d, racers[0].car.yaw));
 				}
 				if v.f >= 1.0 {
 					v.active = false;
@@ -3324,12 +3331,12 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				let dx = at[0] - car_pos[0];
 				let dz = at[2] - car_pos[2];
 				let d = (dx * dx + dz * dz).sqrt();
-				const REACH: f32 = 600.0;
-				if d < REACH {
+				let reach = sound.maxdist_of(&am.file, 600.0);
+				if d < reach {
 					if am.voice == 0 {
 						am.voice = sound.r#loop(&am.file);
 					}
-					sound.set(am.voice, 1.0 - d / REACH);
+					sound.set_panned(am.voice, 1.0 - d / reach, 1.0, pan_of(dx, dz, d, racers[0].car.yaw));
 				} else if am.voice != 0 {
 					sound.stop_voice(am.voice);
 					am.voice = 0;
@@ -3453,6 +3460,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			}
 			let car_chunk = racers[0].car.chunk;
 			let car_pos = racers[0].car.pos;
+			let car_yaw = racers[0].car.yaw;
 			// behavior.ini: the Supercop sees the player within FrontVisibilityRange chunks
 			// ahead of it, RearVisibilityRange behind.
 			{
@@ -3534,14 +3542,14 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			}
 			// The siren, louder the closer the car to the player.
 			if rc.police == Racer::CHASING {
-				let pd = ((rc.car.pos[0] - car_pos[0]) * (rc.car.pos[0] - car_pos[0])
-					+ (rc.car.pos[2] - car_pos[2]) * (rc.car.pos[2] - car_pos[2]))
-					.sqrt();
-				let v = (1.0 - pd / 1500.0).clamp(0.0, 1.0);
+				let dx = rc.car.pos[0] - car_pos[0];
+				let dz = rc.car.pos[2] - car_pos[2];
+				let pd = (dx * dx + dz * dz).sqrt();
+				let v = sound.falloff("POLITIE_SIRENE", pd, 1500.0);
 				if rc.siren == 0 {
 					rc.siren = sound.r#loop("POLITIE_SIRENE");
 				}
-				sound.set(rc.siren, v);
+				sound.set_panned(rc.siren, v, 1.0, pan_of(dx, dz, pd, car_yaw));
 			} else if rc.siren != 0 {
 				sound.stop_voice(rc.siren);
 				rc.siren = 0;
