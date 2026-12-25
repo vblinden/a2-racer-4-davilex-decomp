@@ -491,6 +491,7 @@ enum F {
 	DoubleKeys,
 	HighScore,
 	Internet,
+	Display,
 }
 
 /// What a form's handler does; the handlers queue these, and the menu runs them as soon
@@ -547,6 +548,10 @@ enum Act {
 	RaceWithInfo(Screen),
 	AskClose,
 	CloseDlgOk,
+	OpenDisplay,
+	DisplayOk,
+	DisplayCancel,
+	DisplayToggle(String),
 	HighScoreOk,
 	InternetOk,
 	Help(F),
@@ -705,6 +710,7 @@ struct Menu {
 	doublekeys: Form,
 	highscore: Form,
 	internet: Form,
+	displayf: Form,
 
 	quick: bool,
 	screen: Screen,
@@ -791,7 +797,7 @@ forms! {
 	Lose => lose, WinChase => win_chase, LoseChase => lose_chase, WinFinal => win_final, Intro => intro,
 	NewP => newp, Player => playerf, DeleteP => deletep, Options => options, KeySet => keyset, JoySet => joyset,
 	WheelSet => wheelset, StartInfo => startinfo, StartInfoKb => startinfo_kb, CloseDlg => closedlg,
-	DoubleKeys => doublekeys, HighScore => highscore, Internet => internet,
+	DoubleKeys => doublekeys, HighScore => highscore, Internet => internet, Display => displayf,
 }
 
 impl Menu {
@@ -1517,6 +1523,7 @@ impl Menu {
 		self.current = n;
 		self.apply_player();
 		self.apply_volumes();
+		self.show_mode();
 		true
 	}
 
@@ -1534,6 +1541,7 @@ impl Menu {
 		self.save.quick_char = clamp(self.info.quick_default_char, 0, (self.info.quick_chars.len() as i32 - 1).max(0));
 		self.current = n;
 		self.apply_player();
+		self.show_mode();
 		self.store_player();
 		true
 	}
@@ -1705,6 +1713,84 @@ impl Menu {
 		*self.slider("sldrSound") = if self.edit.flags[SaveGame::FX_ON] != 0 { self.edit.fx_volume } else { 0 };
 		*self.slider("sldrVoice") = self.edit.voices_volume;
 		self.open_dialog(F::Options, false);
+	}
+
+	/// The advanced video settings (TfrmDisplaySettings): CopySettingsToControls
+	/// from the Options edit copy.
+	fn open_display(&mut self) {
+		let e = self.edit.clone();
+		// Tab captions come from the caps' btnGeneral/btnProblems entries.
+		let cap = |m: &Menu, k: &str, def: &str| {
+			m.res.caps.as_ref().map_or(def.to_string(), |c| c.get_or("TfrmDisplaySettings", k, def))
+		};
+		let g = cap(self, "btnGeneral.Caption", "Algemeen");
+		let p = cap(self, "btnProblems.Caption", "Problemen");
+		let f = self.form(F::Display);
+		f.page = 0;
+		set_checked(f, "optLowDetail", e.texture_memory == 0);
+		set_checked(f, "optMediumDetail", e.texture_memory == 1);
+		set_checked(f, "optHighDetail", e.texture_memory >= 2);
+		set_checked(f, "btnBrightnessDark", e.gamma == 2);
+		set_checked(f, "btnBrightnessLight", e.gamma == 1);
+		set_checked(f, "chkMipMapping", e.flags[SaveGame::MIPMAPPING] != 0);
+		set_checked(f, "btnAlphaBlending", e.flags[SaveGame::ALPHA_BLENDING] != 0);
+		set_checked(f, "btnBilinearFiltering", e.flags[SaveGame::BILINEAR] != 0);
+		set_checked(f, "btnWaitVbl", e.flags[SaveGame::WAIT_VBL] != 0);
+		set_checked(f, "btnRenderToVideoMemory", e.render_focus == 0);
+		if let Some(c) = f.get("pnlGeneral") {
+			c.caption = g;
+		}
+		if let Some(c) = f.get("pnlProblems") {
+			c.caption = p;
+		}
+		if let Some(c) = f.get("cboDriver") {
+			if c.items.is_empty() {
+				c.items.push("OpenGL".to_string());
+			}
+			c.value = 0;
+			c.colour = rgb(0, 0, 0);
+		}
+		if let Some(c) = f.get("cboResolution") {
+			c.colour = rgb(0, 0, 0);
+			if c.items.is_empty() {
+				c.items = ["320x200", "640x480", "800x600", "1024x768"].iter().map(|s| s.to_string()).collect();
+			}
+			c.value = match e.resolution {
+				0 | 6 => 0,
+				1 => 1,
+				3 => 2,
+				_ => 3,
+			};
+		}
+		self.open_dialog(F::Display, false);
+	}
+
+	/// CopyControlsToSettings for the display dialog, into the Options edit copy.
+	fn display_ok(&mut self) {
+		let chk = |m: &mut Menu, n: &str| checked(m.form(F::Display), n);
+		self.edit.flags[SaveGame::ALPHA_BLENDING] = chk(self, "btnAlphaBlending") as u8;
+		self.edit.flags[SaveGame::BILINEAR] = chk(self, "btnBilinearFiltering") as u8;
+		self.edit.flags[SaveGame::WAIT_VBL] = chk(self, "btnWaitVbl") as u8;
+		self.edit.flags[SaveGame::MIPMAPPING] = chk(self, "chkMipMapping") as u8;
+		self.edit.render_focus = if chk(self, "btnRenderToVideoMemory") { 0 } else { 1 };
+		self.edit.texture_memory = if chk(self, "optLowDetail") {
+			0
+		} else if chk(self, "optMediumDetail") {
+			1
+		} else {
+			2
+		};
+		self.edit.gamma = if chk(self, "btnBrightnessDark") {
+			2
+		} else if chk(self, "btnBrightnessLight") {
+			1
+		} else {
+			0
+		};
+		if let Some(c) = self.form(F::Display).get("cboResolution") {
+			self.edit.resolution = [0, 1, 3, 4][(c.value.max(0) as usize).min(3)];
+		}
+		self.close_dialog();
 	}
 
 	fn key_name(&self, vk: i32) -> String {
@@ -2293,6 +2379,12 @@ impl Menu {
 			}
 			Act::RaceWithInfo(s) => self.race_with_info(s),
 			Act::AskClose => self.ask_close(),
+			Act::OpenDisplay => self.open_display(),
+			Act::DisplayOk => self.display_ok(),
+			Act::DisplayCancel => self.close_dialog(),
+			Act::DisplayToggle(name) => {
+				self.form(F::Display).click(&name);
+			}
 			Act::CloseDlgOk => {
 				self.close_dialog();
 				self.screen = if checked(&mut self.closedlg, "optQuit") { Screen::Quit } else { Screen::Main };
@@ -2575,9 +2667,22 @@ impl Menu {
 		for b in ["btnCancelClick", "btnClose"] {
 			self.handle(F::Options, b, Act::OptionsCancel);
 		}
-		self.handle(F::Options, "btnVideoAdvancedClick", Act::Nothing); // TfrmDisplaySettings: DirectDraw's
-		if let Some(c) = self.options.get("btnVideoAdvanced") {
-			c.enabled = false;
+		// The advanced video settings (TfrmDisplaySettings, modal over Options).
+		self.load(F::Display, "TfrmDisplaySettings", &[]);
+		self.handle(F::Options, "btnVideoAdvancedClick", Act::OpenDisplay);
+		self.handle(F::Display, "btnOkClick", Act::DisplayOk);
+		self.handle(F::Display, "btnCancelClick", Act::DisplayCancel);
+		self.handle(F::Display, "btnHelpStdClick", Act::Help(F::Display));
+		for (lbl, ctl) in [
+			("lblBilinearFilteringClick", "btnBilinearFiltering"),
+			("lblAlphaBlendingClick", "btnAlphaBlending"),
+			("lblRenderToVideoMemoryClick", "btnRenderToVideoMemory"),
+			("lblWaitVblClick", "btnWaitVbl"),
+			("lblMipmappingClick", "chkMipMapping"),
+			("lblBrightnessLightClick", "btnBrightnessLight"),
+			("lblBrightnessDarkClick", "btnBrightnessDark"),
+		] {
+			self.handle(F::Display, lbl, Act::DisplayToggle(ctl.to_string()));
 		}
 
 		// The keys (TfrmKeySettings): click a key's button, then press the key; the names are
@@ -3099,6 +3204,7 @@ pub fn menu_main(data_dir: &str, rcs: &Rc<NamedArchive>, screenshot: &str, save_
 		doublekeys: Form::default(),
 		highscore: Form::default(),
 		internet: Form::default(),
+		displayf: Form::default(),
 		quick: false,
 		screen: Screen::Main,
 		voice: MenuSound { rcs: Some(menu_rcs), dir: menu_dir, ..Default::default() },

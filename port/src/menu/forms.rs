@@ -129,6 +129,12 @@ pub struct Control {
 	pub on_change: String,
 	/// the panel it is in: radio buttons are one choice per panel
 	pub group: String,
+	/// the tab sheet it belongs to (-1: always shown)
+	pub page: i32,
+	/// a tab sheet's own index
+	pub tab: i32,
+	/// a combo box's items; `value` is the selection
+	pub items: Vec<String>,
 	/// a TEdit's Color
 	pub back: u32,
 	/// Graphics: up, hover, down, focus, disabled; and the click region.
@@ -147,6 +153,8 @@ impl Control {
 	pub const GRAPHIC: i32 = 6;
 	pub const EDIT: i32 = 7;
 	pub const SLIDER: i32 = 8;
+	pub const TAB: i32 = 9;
+	pub const COMBO: i32 = 10;
 }
 
 impl Default for Control {
@@ -175,6 +183,9 @@ impl Default for Control {
 			value: 0,
 			on_change: String::new(),
 			group: String::new(),
+			page: -1,
+			tab: -1,
+			items: Vec::new(),
 			back: 0xffffffff,
 			look: Default::default(),
 			region: None,
@@ -205,6 +216,8 @@ pub struct Form {
 	pub y: i32,
 	pub w: i32,
 	pub h: i32,
+	/// the active tab sheet of a page control
+	pub page: i32,
 
 	hover: i32,
 	pressed: i32,
@@ -226,6 +239,7 @@ impl Default for Form {
 			y: 0,
 			w: 800,
 			h: 600,
+			page: 0,
 			hover: -1,
 			pressed: -1,
 			dragging: -1,
@@ -239,17 +253,40 @@ struct Placed<'a> {
 	ox: i32,
 	oy: i32,
 	group: String,
+	/// the tab sheet it is on (-1: always)
+	page: i32,
+	tab: i32,
 }
 
-/// Every component with its place on the form: a panel's children are placed in it.
-fn walk<'a>(root: &DfmObject, o: &'a DfmObject, ox: i32, oy: i32, group: &str, all: &mut Vec<Placed<'a>>) {
-	all.push(Placed { o, ox, oy, group: group.to_string() });
-	let bx = !std::ptr::eq(o, root) && (o.cls == "TPanel" || o.cls == "TGroupBox");
+/// Every component with its place on the form: a panel's children are placed in it,
+/// a tab sheet's children belong to that sheet.
+fn walk<'a>(
+	root: &DfmObject,
+	o: &'a DfmObject,
+	ox: i32,
+	oy: i32,
+	group: &str,
+	page: i32,
+	tabs: &mut i32,
+	all: &mut Vec<Placed<'a>>,
+) {
+	let (mut my_page, mut my_tab) = (page, -1);
+	if o.cls == "TTabSheet" {
+		my_tab = *tabs;
+		*tabs += 1;
+		my_page = my_tab;
+	}
+	all.push(Placed { o, ox, oy, group: group.to_string(), page: my_page, tab: my_tab });
+	let bx = !std::ptr::eq(o, root)
+		&& (o.cls == "TPanel" || o.cls == "TGroupBox" || o.cls == "TPageControl" || o.cls == "TTabSheet");
 	for c in &o.children {
 		if bx {
-			walk(root, c, ox + o.get_int("Left", 0), oy + o.get_int("Top", 0), &o.name, all);
+			let g = if o.cls == "TTabSheet" { group } else { &o.name };
+			// A sheet's client area starts below the tab strip.
+			let strip = if o.cls == "TTabSheet" { 24 } else { 0 };
+			walk(root, c, ox + o.get_int("Left", 0), oy + o.get_int("Top", 0) + strip, g, my_page, tabs, all);
 		} else {
-			walk(root, c, ox, oy, group, all);
+			walk(root, c, ox, oy, group, my_page, tabs, all);
 		}
 	}
 }
@@ -281,15 +318,15 @@ impl Form {
 		let picture = res.image(&format!("{}.tga", dialog_picture.unwrap_or(&short_name)));
 		self.background = res.image(&format!("{short_name}.bmp"));
 		let mut all = Vec::new();
-		walk(&dfm, &dfm, 0, 0, "", &mut all);
+		walk(&dfm, &dfm, 0, 0, "", -1, &mut 0, &mut all);
 		let mut offset: Vec<(i32, i32)> = Vec::new();
-		self.w = dfm.get_int("ClientWidth", 800);
-		self.h = dfm.get_int("ClientHeight", 600);
+		self.w = dfm.get_int("ClientWidth", dfm.get_int("Width", 800));
+		self.h = dfm.get_int("ClientHeight", dfm.get_int("Height", 600));
 		// Dialogs are the TfrmCoolDialog family (TBalloonForm's too); screens fill it.
 		self.dialog = false;
 		let mut k = klass.to_string();
 		while !k.is_empty() && !self.dialog {
-			self.dialog = k == "TfrmCoolDialog" || k == "TBalloonForm";
+			self.dialog = k == "TfrmCoolDialog" || k == "TBalloonForm" || k == "TfrmDisplaySettings";
 			k = prog.parent(&k);
 		}
 		if self.dialog {
@@ -315,14 +352,25 @@ impl Form {
 			c.kind = match o.cls.as_str() {
 				"TImage" => Control::IMAGE,
 				"TLabel" | "TDaviLinkLabel" => Control::LABEL,
-				"TGDIButton" => Control::BUTTON,
-				"TGDIRadioButton" => Control::RADIO,
-				"TGDICheckBox" => Control::CHECK,
+				"TGDIButton" | "TButton" => Control::BUTTON,
+				"TGDIRadioButton" | "TRadioButton" => Control::RADIO,
+				"TGDICheckBox" | "TCheckBox" => Control::CHECK,
 				"TGDIGraphic" => Control::GRAPHIC,
 				"TEdit" => Control::EDIT,
 				"TDaviGraphicSlider" => Control::SLIDER,
+				"TTabSheet" => Control::TAB,
+				"TComboBox" => Control::COMBO,
+				"TPageControl" => Control::OTHER,
 				_ => continue,
 			};
+			c.page = p.page;
+			c.tab = p.tab;
+			if c.kind == Control::COMBO
+				&& let Some(items) = o.prop("Items")
+				&& items.kind == DfmValue::LIST
+			{
+				c.items = items.list.iter().map(|v| v.s.clone()).collect();
+			}
 			c.x = o.get_int("Left", 0);
 			c.y = o.get_int("Top", 0);
 			c.w = o.get_int("Width", 0);
@@ -410,6 +458,18 @@ impl Form {
 			c.x += self.x + offset[i].0;
 			c.y += self.y + offset[i].1;
 		}
+		// Tab sheets: small headers side by side along the page control's top.
+		{
+			let mut tx = 0i32;
+			for c in &mut self.controls {
+				if c.kind == Control::TAB {
+					c.x += tx;
+					tx += 92;
+					c.w = 88;
+					c.h = 22;
+				}
+			}
+		}
 		const STATES: [&str; 5] = ["_up", "_hi", "_do", "_fo", "_di"];
 		for c in &mut self.controls {
 			let Some(p) = defs.get(&c.definition) else {
@@ -458,9 +518,12 @@ impl Form {
 		}
 		if let Some(bg) = &self.background {
 			cv.blit(bg, self.x, self.y, 1.0);
+		} else if self.dialog {
+			// A plain Delphi form face (clBtnFace) under its controls.
+			cv.fill(self.x, self.y, self.w, self.h, rgb(212, 208, 200), 1.0);
 		}
 		for (i, c) in self.controls.iter().enumerate() {
-			if !c.visible {
+			if !c.visible || (c.page >= 0 && c.kind != Control::TAB && c.page != self.page) {
 				continue;
 			}
 			let i = i as i32;
@@ -484,6 +547,18 @@ impl Form {
 					};
 					if let Some(img) = c.look[s].as_ref().or(c.look[0].as_ref()) {
 						cv.blit(img, c.x, c.y, 1.0);
+					} else if c.caption != c.name {
+						// A plain Delphi control (no TGDI look): a grey box with its
+						// caption, a mark when checked. Placeholder captions (the
+						// control's own name) stay undrawn, as before.
+						cv.fill(c.x, c.y, c.w, c.h, rgb(192, 192, 192), 1.0);
+						if let Some(font) = &res.font {
+							let mut t = c.caption.clone();
+							if c.checked && (c.kind == Control::CHECK || c.kind == Control::RADIO) {
+								t = format!("x {}", t);
+							}
+							font.draw(cv, c.x + 3, c.y + (c.h - c.font_px as i32) / 2, &t, c.font_px, rgb(0, 0, 0));
+						}
 					}
 					if let Some(font) = &res.font {
 						if c.show_caption && !c.caption.is_empty() {
@@ -535,6 +610,25 @@ impl Form {
 					let t = format!("{}{}", c.caption, if (sys_ticks() / 500) % 2 != 0 { "_" } else { "" });
 					if let Some(font) = &res.font {
 						font.draw(cv, c.x + 3, c.y + (c.h - c.font_px as i32) / 2, &t, c.font_px, c.colour);
+					}
+				}
+				// A tab sheet's header: a raised tab when active.
+				Control::TAB => {
+					let col = if c.tab == self.page { rgb(220, 220, 220) } else { rgb(160, 160, 160) };
+					cv.fill(c.x, c.y, c.w, c.h, col, 1.0);
+					if let Some(font) = &res.font
+						&& !c.caption.is_empty()
+					{
+						let lx = c.x + ((c.w as f32 - font.width(&c.caption, c.font_px)) / 2.0) as i32;
+						font.draw(cv, lx, c.y + (c.h - c.font_px as i32) / 2, &c.caption, c.font_px, rgb(0, 0, 0));
+					}
+				}
+				Control::COMBO => {
+					cv.fill(c.x, c.y, c.w, c.h, c.back, 1.0);
+					if let Some(font) = &res.font {
+						let t = c.items.get(c.value.max(0) as usize).cloned().unwrap_or_default();
+						font.draw(cv, c.x + 3, c.y + (c.h - c.font_px as i32) / 2, &t, c.font_px, c.colour);
+						font.draw(cv, c.x + c.w - 14, c.y + (c.h - c.font_px as i32) / 2, "v", c.font_px, c.colour);
 					}
 				}
 				_ => {}
@@ -608,8 +702,13 @@ impl Form {
 			let clickable = c.kind == Control::BUTTON
 				|| c.kind == Control::RADIO
 				|| c.kind == Control::CHECK
+				|| c.kind == Control::TAB
+				|| c.kind == Control::COMBO
 				|| ((c.kind == Control::LABEL || c.kind == Control::IMAGE || c.kind == Control::GRAPHIC)
 					&& !c.on_click.is_empty());
+			if c.page >= 0 && c.kind != Control::TAB && c.page != self.page {
+				continue;
+			}
 			if clickable && self.hit(c, inp.mouse_x, inp.mouse_y) {
 				self.hover = i as i32;
 				break;
@@ -648,6 +747,23 @@ impl Form {
 	}
 
 	fn activate(&mut self, i: usize) {
+		if self.controls[i].kind == Control::TAB {
+			self.page = self.controls[i].tab;
+			return;
+		}
+		if self.controls[i].kind == Control::COMBO {
+			let n = self.controls[i].items.len() as i32;
+			if n > 0 {
+				self.controls[i].value = (self.controls[i].value + 1) % n;
+			}
+			let oc = self.controls[i].on_change.clone();
+			if !oc.is_empty()
+				&& let Some(h) = self.handlers.get_mut(&oc)
+			{
+				h();
+			}
+			return;
+		}
 		if self.controls[i].kind == Control::RADIO {
 			let group = self.controls[i].group.clone();
 			for o in &mut self.controls {

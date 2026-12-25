@@ -167,7 +167,7 @@ const fn sk(base: i32, spread: f32, out: f32, up_lo: f32, up_hi: f32, life_lo: f
 
 #[rustfmt::skip]
 const SCENERY_KINDS: [SceneryKind; Effects::SCENERY_KINDS as usize] = [
-	sk(40, 5.0, 2.0, 7.5, 10.0, 4.0, 8.0, 9.81, -0.1, 0.5, Landing::Settle, 100.0), // 0x45bfe0
+	sk(40, 5.0, 2.0, 5.0, 10.0, 4.0, 8.0, 9.81, -0.1, 0.5, Landing::Settle, 100.0), // 0x45bfe0
 	sk(35, 20.0, 4.0, 20.0, 30.0, 4.0, 8.0, 0.0, 0.0, 0.0, Landing::Fly, 0.0), // 0x458f50
 	sk(40, 5.0, 1.0, 20.0, 30.0, 4.0, 8.0, 20.0, -0.05, 0.25, Landing::Settle, -1.0), // 0x45c9c0
 	sk(35, 5.0, 1.0, 70.0, 100.0, 4.0, 8.0, 150.0, -0.05, 0.25, Landing::Bounce, 50.0), // 0x460bb0
