@@ -661,7 +661,7 @@ impl Effects {
 					continue;
 				}
 				// glTranslate(p) * glRotate(y) * glRotate(x) * glRotate(z) * glScale(s):
-				// scale the local vertex, rotate around z, x then y, then translate.
+				// scale the local vertex, rotate around z, y then x, then translate.
 				let (sz, cz) = q.rot[2].sin_cos();
 				let (sx, cx) = q.rot[0].sin_cos();
 				let (sy, cy) = q.rot[1].sin_cos();
@@ -678,14 +678,15 @@ impl Effects {
 						let mut x = v.x * q.scale[0];
 						let mut y = v.y * q.scale[1];
 						let mut z = v.z * q.scale[2];
+						// Rz, then Ry, then Rx (the original's FUN_00460730 order).
 						let (nx, ny) = (x * cz - y * sz, x * sz + y * cz);
 						x = nx;
 						y = ny;
-						let (ny, nz) = (y * cx - z * sx, y * sx + z * cx);
-						y = ny;
-						z = nz;
 						let (nx, nz) = (x * cy + z * sy, -x * sy + z * cy);
 						x = nx;
+						z = nz;
+						let (ny, nz) = (y * cx - z * sx, y * sx + z * cx);
+						y = ny;
 						z = nz;
 						tri[t] = MeshVertex {
 							x: q.p[0] + x,

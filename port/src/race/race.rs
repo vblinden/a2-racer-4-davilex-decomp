@@ -3842,6 +3842,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		{
 			glPushMatrix();
 			glTranslatef(eye[0], eye[1], eye[2]);
+			glScalef(10.0, 4.0, 10.0);
 			glDepthMask(GL_FALSE);
 			r.draw_mesh(&m, textures.get(&sky[0].texture), None);
 			glDepthMask(GL_TRUE);
