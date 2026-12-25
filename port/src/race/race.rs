@@ -2215,7 +2215,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				v.sound = Some("PLANE");
 				Some("a_VLIEGT")
 			}
-			Path::RANDOM_TRAFFIC => None,
+			Path::RANDOM_TRAFFIC | Path::EXIT_TRAFFIC_ALWAYS => None,
 			_ => continue,
 		};
 		if let Some(anim) = anim {
@@ -2316,7 +2316,6 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		scenery_triggers.push(SceneryTrigger { obj: oi, kind, radius, touching: false });
 	}
 	let car_radius = mesh_radius(racers[0].model.body.as_ref());
-	let mut smoke_clock = 0.0f32;
 	let mut tyre_clock = 0.0f32;
 	let mut beacon: Option<Rc<Mesh>> = None;
 	let mut beacon_tex = 0u32;
@@ -2936,10 +2935,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		}
 		flash_message = 0.0f32.max(flash_message - frame_dt);
 		message_time = 0.0f32.max(message_time - frame_dt);
-		// A wreck smokes (damage over 900, a puff each 200 ms, front or back).
-		smoke_clock += frame_dt;
-		if smoke_clock >= 0.2 && frame_dt < 1.0 / 12.0 {
-			smoke_clock = 0.0;
+		// A wreck smokes (damage over 900, front or back; the original has no time
+		// gate, only the fps >= 12 check and a free puff slot).
+		if frame_dt < 1.0 / 12.0 {
 			for rc in &racers {
 				if rc.damage <= 900.0 {
 					continue;
@@ -2975,12 +2973,12 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					p[a] = car.pos[a] + right[a] * wx + fwd[a] * car.spec.wheel_rear[2];
 				}
 				fx.skid(side, &p, &right, level, clock);
-				if level > 0 && tyre_clock >= 0.1 && frame_dt < 1.0 / 12.0 {
+				if level > 0 && tyre_clock >= 0.2 && frame_dt < 1.0 / 12.0 {
 					let v = [car.vel[0], 0.0, car.vel[2]];
 					fx.smoke(&p, &v, false);
 				}
 			}
-			if tyre_clock >= 0.1 {
+			if tyre_clock >= 0.2 {
 				tyre_clock = 0.0;
 			}
 			// plr_car.cpp SLIP: the tyres squealing from level 1, volume
@@ -3112,7 +3110,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					v.active = true;
 					v.armed = false;
 					v.f = 0.0;
-					if path.r#type == Path::RANDOM_TRAFFIC && !traffic.kinds.is_empty() {
+					if (path.r#type == Path::RANDOM_TRAFFIC || path.r#type == Path::EXIT_TRAFFIC_ALWAYS)
+						&& !traffic.kinds.is_empty()
+					{
 						let spec = traffic.pick(random(&mut rnd)).unwrap();
 						v.model = models.entry(spec.animation.clone()).or_default().clone();
 					}
@@ -4046,7 +4046,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					glow(3, &rc.car.spec.light_front, 0.0f32.max(((0.0f32.min(dot)).abs() - 0.6) * 3.5));
 					glow(4, &rc.car.spec.light_rear, 0.0f32.max(((0.0f32.min(-dot)).abs() - 0.6) * 3.5));
 				}
-				if rc.siren != 0
+				// The beacons flash in every state but traffic-like (after giving
+				// up), parked ones included (FUN_00436dc0's state != 25).
+				if (rc.police == Racer::CHASING || rc.police == Racer::WAITING)
 					&& let Some(beacon) = &beacon
 				{
 					// Both beacons turn the same way at 6000/1024 turns a second (the

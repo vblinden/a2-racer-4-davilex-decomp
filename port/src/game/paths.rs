@@ -43,6 +43,7 @@ impl Path {
 	pub const HELICOPTER: i32 = 5;
 	pub const RANDOM_TRAFFIC: i32 = 6;
 	pub const PLANE: i32 = 7;
+	pub const EXIT_TRAFFIC_ALWAYS: i32 = 12;
 	pub const PCOP_DEADEND: i32 = 13;
 	pub const PCOP_STOPEND: i32 = 14;
 	pub const PCOP_WAYPOINT: i32 = 15;
